@@ -1,18 +1,18 @@
-import os
+from pathlib import Path
 
 from ament_index_python import get_package_share_directory
-from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from launch import LaunchDescription
 
-def generate_launch_description():
-    """
-    Generate the launch description.
+
+def generate_launch_description() -> LaunchDescription:
+    """Generate the launch description.
 
     Returns:
-        LaunchDescription -- The launch description.
+        The launch description.
     """
     debug = LaunchConfiguration("debug")
     params_file = LaunchConfiguration("params_file")
@@ -24,10 +24,10 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "params_file",
-                default_value=os.path.join(
-                    get_package_share_directory("state_machine"),
-                    "config",
-                    "ros_params.yaml",
+                default_value=str(
+                    Path(get_package_share_directory("state_machine"))
+                    / "config"
+                    / "ros_params.yaml"
                 ),
                 description="Path to the ROS parameters file",
             ),
@@ -37,8 +37,9 @@ def generate_launch_description():
                 executable="state_machine_node",
                 name="state_machine",
                 parameters=[
-                    {"debug": debug},
                     params_file,
+                    # Last entry wins: the launch argument overrides the YAML file
+                    {"debug": debug},
                 ],
             ),
         ]
