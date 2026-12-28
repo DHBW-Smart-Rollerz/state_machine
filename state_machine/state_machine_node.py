@@ -66,6 +66,7 @@ class StateMachine(SmartyNode):
                 "path_planning_right_subscriber": "/path_planning/target/right",
                 "tracking_topic": "/tracking/state",
                 "target_pose_topic": "/path_planning/target/pose",
+                "target_pose_stamped_topic": "/path_planning/target/pose_stamped",
                 "crossing_detection_topic": "/crossing_detection/result",
                 # Publisher topics
                 "lights_topic": "/lights",
@@ -87,12 +88,12 @@ class StateMachine(SmartyNode):
                     None,
                 ),
                 "path_planning_left_subscriber": (
-                    std_msgs.msg.Float32MultiArray,
+                    state_msgs.msg.Float32ArrayStamped,
                     self.new_left_lane,
                     None,
                 ),
                 "path_planning_right_subscriber": (
-                    std_msgs.msg.Float32MultiArray,
+                    state_msgs.msg.Float32ArrayStamped,
                     self.new_right_lane,
                     None,
                 ),
@@ -119,6 +120,7 @@ class StateMachine(SmartyNode):
                 "car_lane_topic": (std_msgs.msg.String, None),
                 "goal_lane_topic": (std_msgs.msg.String, None),
                 "target_pose_topic": (geometry_msgs.msg.Vector3, None),
+                "target_pose_stamped_topic": (geometry_msgs.msg.Vector3Stamped, None),
                 "path_planning_direction_topic": (std_msgs.msg.String, None),
             },
         )
@@ -128,6 +130,10 @@ class StateMachine(SmartyNode):
         self.node_state_clients = {
             node: AsyncParameterClient(self, node.value) for node in Nodes
         }
+        # Header of the camera frame the lane coefficients of each lane come from.
+        # The lock keeps coefficients and header consistent for the pose thread.
+        self.lane_headers: dict[str, std_msgs.msg.Header] = {}
+        self.lane_lock = threading.Lock()
         self.blackboard = self.init_black_board()
         self.blackboard.drive_mode = DriveMode.UNDEFINED.value
         self.blackboard.active_drive_mode = DriveMode.UNDEFINED.value
@@ -344,21 +350,25 @@ class StateMachine(SmartyNode):
         self.blackboard.crossing_lines = [dict(line) for line in processed]
         return True
 
-    def new_left_lane(self, msg: std_msgs.msg.Float32MultiArray):
+    def new_left_lane(self, msg: state_msgs.msg.Float32ArrayStamped):
         """Callback function for the left lane subscriber."""
         # Coefficients arrive in low-to-high order [a₀, a₁, a₂] → a₀ + a₁·x + a₂·x²
         line_coefs = list(msg.data)
-        self.blackboard.lane_coefficients["left"] = np.poly1d(np.array(line_coefs))
+        with self.lane_lock:
+            self.blackboard.lane_coefficients["left"] = np.poly1d(np.array(line_coefs))
+            self.lane_headers["left"] = msg.header
         left_lane = self.blackboard.lane_coefficients.get("left", None)
         right_lane = self.blackboard.lane_coefficients.get("right", None)
         self.blackboard.car_lane = get_car_location(left_lane, right_lane)
         return True
 
-    def new_right_lane(self, msg: std_msgs.msg.Float32MultiArray):
+    def new_right_lane(self, msg: state_msgs.msg.Float32ArrayStamped):
         """Callback function for the right lane subscriber."""
         # Coefficients arrive in low-to-high order [a₀, a₁, a₂] → a₀ + a₁·x + a₂·x²
         line_coefs = list(msg.data)
-        self.blackboard.lane_coefficients["right"] = np.poly1d(np.array(line_coefs))
+        with self.lane_lock:
+            self.blackboard.lane_coefficients["right"] = np.poly1d(np.array(line_coefs))
+            self.lane_headers["right"] = msg.header
         left_lane = self.blackboard.lane_coefficients.get("left", None)
         right_lane = self.blackboard.lane_coefficients.get("right", None)
         self.blackboard.car_lane = get_car_location(left_lane, right_lane)
@@ -403,13 +413,26 @@ class StateMachine(SmartyNode):
         self.debug_state_topic.publish(msg)
         return True
 
-    def target_pose_publisher_fun(self, target_pose: dict):
-        """Publish the target pose."""
+    def target_pose_publisher_fun(
+        self, target_pose: dict, header: std_msgs.msg.Header | None = None
+    ):
+        """Publish the target pose.
+
+        The pose is published twice: unstamped for the controller (querregelung
+        expects a Vector3) and stamped with the header of the camera frame the lane
+        coefficients come from, to trace the pose back to its camera image. A pose
+        that is not computed from a camera frame has an empty header (stamp 0).
+        """
         msg = geometry_msgs.msg.Vector3()
         msg.x = target_pose.get("x", 0.0)
         msg.y = target_pose.get("y", 0.0)
         msg.z = target_pose.get("z", 0.0)
         self.target_pose_topic.publish(msg)
+        self.target_pose_stamped_topic.publish(
+            geometry_msgs.msg.Vector3Stamped(
+                header=header or std_msgs.msg.Header(), vector=msg
+            )
+        )
         return True
 
     def path_planning_direction_publisher_fun_thread(self):
@@ -488,18 +511,21 @@ class StateMachine(SmartyNode):
                 continue
 
             if self.blackboard.goal_lane in (Location.LEFT_LANE, Location.LEFT):
-                p = self.blackboard.lane_coefficients.get("left", None)
+                lane = "left"
             elif self.blackboard.goal_lane in (Location.RIGHT_LANE, Location.RIGHT):
-                p = self.blackboard.lane_coefficients.get("right", None)
+                lane = "right"
             else:
-                p = None
+                continue
 
+            with self.lane_lock:
+                p = self.blackboard.lane_coefficients.get(lane, None)
+                header = self.lane_headers.get(lane)
             if p is None:
                 continue
 
             target_coeffs = p.coefficients
             ref_x, ref_y, theta = self._ref_point_controller(target_coeffs)
-            self.target_pose_publisher_fun({"x": ref_x, "y": ref_y, "z": theta})
+            self.target_pose_publisher_fun({"x": ref_x, "y": ref_y, "z": theta}, header)
 
     #################################
     # Speed limit thread
