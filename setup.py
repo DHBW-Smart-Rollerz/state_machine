@@ -25,7 +25,7 @@ setup(
     maintainer_email="info@dhbw-smartrollerz.org",
     description="TODO: Package description",
     license="TODO: License declaration",
-    tests_require=["pytest"],
+    extras_require={"test": ["pytest"]},
     entry_points={
         "console_scripts": [
             f"state_machine_node = {package_name}.state_machine_node:main",

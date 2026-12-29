@@ -1,0 +1,790 @@
+# Smarty – state machine for Sismic
+# Ported from statecharts 01 to 05. State names match the charts, except for
+# ENTRY (EINSTIEG), DRIVING (FAHRT) and SPEED_LIMIT (TEMPOLIMIT).
+#
+# How the arrow labels were translated:
+#   "something happens"   (intersection detected, Ready pressed)  -> event
+#   "something is true"   (left lane clear, Smarty stands still)  -> guard on sensors.*
+#   text inside a state   (indicator left, change lane)           -> on entry using output.*
+#
+# sensors, output and debug are provided from outside, see CLAUDE.md
+
+statechart:
+  name: Smarty
+  preamble: |
+    # Mission time in seconds (03, 04, 05)
+    MISSION_TIME = {'free_drive': 120, 'obstacle': 300, 'mapping': 180, 'navigation': 180}
+    # How long "flash the hazard lights once" takes (04d), value still to be decided
+    T_HAZARD_LIGHTS = 1.0
+
+    mode = None               # only changed in MODE_SELECT
+    start_time = 0            # start of the mission time
+    target_id = 0             # ID of the next landmark
+    intersection_type = None  # 'stop_line', 'give_way_line' or 'no_line'
+    hold_time = 0             # seconds to stand still at the line
+    direction = 'straight'    # mandatory direction: 'straight', 'left' or 'right'
+    parking_side = None       # 'right' or 'left'
+
+  root state:
+    name: smarty
+    initial: STANDBY
+    states:
+
+      # ===============================================================
+      # 01 Overall flow
+      # ===============================================================
+      - name: STANDBY
+        initial: MODE_SELECT
+        transitions:
+          # Go to ARMED when the Ready button is pressed
+          - target: ARMED
+            event: ready
+            guard: mode is not None   # A mode must be set, otherwise no transition
+        states:
+          - name: MODE_SELECT
+            # Do not drive, blink the colour of the selected mode
+            on entry: |
+              output.drive('stand_still')
+              output.light_code(mode, blinking=True)
+            transitions:
+              # Take over a newly selected mode, internal transition
+              - guard: sensors.mode in MISSION_TIME and sensors.mode != mode # Checks that the selected mode exists and differs from the current one
+                # Set the mode, keep blinking its colour
+                action: |
+                  mode = sensors.mode
+                  output.light_code(mode, blinking=True)
+
+          - name: STOPPED
+            # Do not drive, show the colour for "stopped"
+            on entry: |
+              output.drive('stand_still')
+              output.light_code('stopped')
+            transitions:
+              # Go to "MODE_SELECT" when the Mode Clear button is pressed
+              - target: MODE_SELECT
+                event: mode_clear
+
+      - name: START_BOX
+        initial: ARMED
+        transitions:
+          # Go to STOPPED when the remote control takes over
+          - target: STOPPED
+            guard: sensors.remote_active
+        states:
+          - name: ARMED
+            # Do not drive, show the mode colour permanently
+            on entry: |
+              output.drive('stand_still')
+              output.light_code(mode)
+            transitions:
+              # Go to LEAVING_BOX when the QR code of the start box disappears
+              - target: LEAVING_BOX
+                event: gate_opened
+              # Go to MODE_SELECT when the Mode Clear button is pressed
+              - target: MODE_SELECT
+                event: mode_clear
+
+          - name: LEAVING_BOX
+            # Start the mission time, target ID = 0 (Navigation), reset the mandatory direction, drive off straight ahead
+            on entry: |
+              start_time = time
+              target_id = 0
+              direction = 'straight'
+              output.drive('straight')
+            transitions:
+              # Go to "IN_MISSION" when Smarty has left the start box (after a fixed time)
+              - target: IN_MISSION
+                event: box_exited
+
+      - name: IN_MISSION
+        transitions:
+          # Go to STOPPED when the mission time is over
+          - target: STOPPED
+            guard: time - start_time >= MISSION_TIME[mode]
+          # Go to STOPPED when the mission goal is reached (3 laps in Obstacle mode)
+          - target: STOPPED
+            event: mission_goal_reached
+          # Go to STOPPED when the STOP button is pressed
+          - target: STOPPED
+            event: stop_button
+
+        parallel states:
+
+          # -----------------------------------------------------------
+          - name: DRIVING
+            initial: AUTONOMOUS
+            states:
+
+              - name: AUTONOMOUS
+                initial: c_mode
+                # Switch the indicator off when leaving AUTONOMOUS (mainly towards RC_MODE)
+                on exit: output.indicator('off')
+                transitions:
+                  # Go to RC_MODE when the remote control takes over
+                  - target: RC_MODE
+                    guard: sensors.remote_active
+                states:
+                  # History of the AUTONOMOUS state
+                  - name: AUTONOMOUS_H
+                    type: shallow history
+                    memory: c_mode
+
+                  - name: c_mode
+                    transitions:
+                      # From the choice node to Free Drive if mode "Free Drive" was selected
+                      - target: FREE_DRIVE
+                        guard: mode == 'free_drive'
+                      # From the choice node to Obstacle Evasion if mode "Obstacle" was selected
+                      - target: OBSTACLE_EVASION
+                        guard: mode == 'obstacle'
+                      # From the choice node to Mapping if mode "Mapping" was selected
+                      - target: MAPPING
+                        guard: mode == 'mapping'
+                      # From the choice node to Navigation if mode "Navigation" was selected
+                      - target: NAVIGATION
+                        guard: mode == 'navigation'
+
+                  # ===================================================
+                  # 03 Free Drive
+                  # ===================================================
+                  - name: FREE_DRIVE
+                    initial: FD_DRIVE
+                    states:
+                      - name: FD_DRIVE
+                        # Use both lanes
+                        on entry: output.drive('both_lanes')
+                        transitions:
+                          # Go to FD_CROSS when an intersection is detected
+                          - target: FD_CROSS
+                            event: intersection_detected
+                      - name: FD_CROSS
+                        # Cross the intersection straight ahead
+                        on entry: output.drive('cross_straight')
+                        transitions:
+                          # Go to FD_DRIVE when Smarty has left the intersection
+                          - target: FD_DRIVE
+                            event: intersection_exited
+
+                  # ===================================================
+                  # 04 Obstacle Evasion
+                  # ===================================================
+                  - name: OBSTACLE_EVASION
+                    initial: ENTRY
+                    states:
+
+                      # Start, and re-entry after RC_MODE.
+                      # If several guards are true, the highest priority wins.
+                      - name: ENTRY
+                        transitions:
+                          # Go to "RETURN_RIGHT" if Smarty is in the left lane and the right lane is completely clear
+                          - target: RETURN_RIGHT
+                            guard: sensors.lane == 'left' and sensors.right_lane_clear
+                            priority: 2
+                          # Go to "EXPRESSWAY" if Smarty is on the expressway (sign detection)
+                          - target: EXPRESSWAY
+                            guard: sensors.on_expressway
+                            priority: 1
+                          # Go to "INTERSECTION" if Smarty is at or already in an intersection
+                          - target: INTERSECTION
+                            guard: sensors.element == 'intersection'
+                          # Go to "STATIC_OBSTACLE" if Smarty detects a static obstacle
+                          - target: STATIC_OBSTACLE
+                            guard: sensors.element == 'static_obstacle'
+                          # Go to "DYNAMIC_OBSTACLE" if Smarty detects a dynamic obstacle
+                          - target: DYNAMIC_OBSTACLE
+                            guard: sensors.element == 'dynamic_obstacle'
+                          # Go to "BARRED_AREA" if Smarty detects a barred area
+                          - target: BARRED_AREA
+                            guard: sensors.element == 'barred_area'
+                          # Go to "CROSSWALK" if Smarty detects a crosswalk
+                          - target: CROSSWALK
+                            guard: sensors.element == 'crosswalk'
+                          # Go to PARKING if Smarty is in a parking spot, or in a parking zone and has not parked yet
+                          - target: PARKING
+                            guard: sensors.element == 'parking_zone' and (sensors.at_element or active('PARK_OPEN'))
+                          # Go to "LANE_FOLLOW" if nothing is detected
+                          - target: LANE_FOLLOW   # else
+                            priority: low
+
+                      - name: RETURN_RIGHT
+                        # Indicate right and change to the right lane
+                        on entry: |
+                          output.indicator('right')
+                          output.drive('change_lane_right')
+                        transitions:
+                          # Go to "LANE_FOLLOW" when Smarty has arrived in the right lane
+                          - target: LANE_FOLLOW
+                            guard: sensors.lane == 'right'
+
+                      - name: LANE_FOLLOW
+                        # Switch the indicator off and drive in the right lane
+                        on entry: |
+                          output.indicator('off')
+                          output.drive('right_lane')
+                        transitions:
+                          # Transitions out of "LANE_FOLLOW", depending on the detected element
+                          - target: INTERSECTION
+                            event: intersection_detected
+                            action: direction = 'straight'
+                          - target: STATIC_OBSTACLE
+                            event: static_obstacle_detected
+                          - target: DYNAMIC_OBSTACLE
+                            event: dynamic_obstacle_detected
+                          - target: BARRED_AREA
+                            event: barred_area_detected
+                          - target: CROSSWALK
+                            event: crosswalk_detected
+                          - target: PARKING
+                            event: parking_zone_detected
+                            guard: active('PARK_OPEN')
+                          - target: EXPRESSWAY
+                            event: expressway_detected
+
+                      - name: EXPRESSWAY
+                        # Set the driving mode for the expressway (possibly faster)
+                        on entry: output.drive('expressway')
+                        transitions:
+                          # Go to "LANE_FOLLOW" when the expressway ends
+                          - target: LANE_FOLLOW
+                            event: expressway_ended
+
+                      # -----------------------------------------------
+                      # 04a Intersection
+                      # -----------------------------------------------
+                      - name: INTERSECTION
+                        initial: c_x
+                        states:
+                          - name: c_x
+                            transitions:
+                              # Go to "X_CROSS" if Smarty is already in the intersection (after RC_MODE)
+                              - target: X_CROSS
+                                guard: sensors.element == 'intersection' and sensors.at_element
+                              # Go to "X_APPROACH" if the intersection is still ahead
+                              - target: X_APPROACH
+                                priority: low
+
+                          - name: X_APPROACH
+                            # Slow down before the intersection
+                            on entry: output.drive('slow_down')
+                            transitions:
+                              # Stay in "X_APPROACH" when a turn sign is detected: remember the mandatory direction and indicate that way
+                              - target: X_APPROACH
+                                event: turn_sign_detected
+                                action: |
+                                  direction = event.direction
+                                  output.indicator(direction)
+                              # Go to the choice node "c_line" when the intersection type is detected
+                              - target: c_line
+                                event: intersection_type_detected
+                                action: intersection_type = event.type
+
+                          - name: c_line
+                            transitions:
+                              # Go to "X_STOP" if there is a stop line (stand still for 3 s)
+                              - target: X_STOP
+                                guard: intersection_type == 'stop_line'
+                                action: hold_time = 3
+                              # Go to "X_STOP" if there is a give-way line (stand still for 1 s)
+                              - target: X_STOP
+                                guard: intersection_type == 'give_way_line'
+                                action: hold_time = 1
+                              # Go to "X_CROSS" if there is no line (Smarty has priority)
+                              - target: X_CROSS
+                                guard: intersection_type == 'no_line'
+
+                          - name: X_STOP
+                            # Stop at the line
+                            on entry: output.drive('stop_at_line')
+                            transitions:
+                              # Go to the choice node "c_prio" when the hold time is over (counted from standstill)
+                              - target: c_prio
+                                guard: after(hold_time) and sensors.standstill_time >= hold_time
+
+                          - name: c_prio
+                            transitions:
+                              # Go to "X_CROSS" if the intersection is clear
+                              - target: X_CROSS
+                                guard: not sensors.obstacle_has_priority
+                              # Go to "X_WAIT" if an obstacle has priority
+                              - target: X_WAIT
+                                guard: sensors.obstacle_has_priority
+
+                          - name: X_WAIT
+                            # Stand still as long as an obstacle has priority
+                            on entry: output.drive('stand_still')
+                            transitions:
+                              # Go to "X_CROSS" when the obstacle is gone
+                              - target: X_CROSS
+                                guard: not sensors.obstacle_has_priority
+
+                          - name: X_CROSS
+                            # Indicate when turning, cross the intersection straight ahead or in the mandatory direction
+                            on entry: |
+                              if direction != 'straight':
+                                  output.indicator(direction)
+                              output.drive('cross_' + direction)
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has left the intersection
+                              - target: LANE_FOLLOW
+                                event: intersection_exited
+
+                      # -----------------------------------------------
+                      # 04b Static obstacle
+                      # -----------------------------------------------
+                      - name: STATIC_OBSTACLE
+                        initial: c_so
+                        states:
+                          - name: c_so
+                            transitions:
+                              # Go to "SO_PASS" if Smarty is already next to the obstacle (after RC_MODE)
+                              - target: SO_PASS
+                                guard: sensors.element == 'static_obstacle' and sensors.at_element
+                              # Go to "SO_CHECK" if the obstacle is still ahead
+                              - target: SO_CHECK
+                                priority: low
+
+                          - name: SO_CHECK
+                            # Wait before the obstacle and check the left lane
+                            on entry: output.drive('wait_before_obstacle')
+                            transitions:
+                              # Go to "SO_LEFT" when the left lane is clear
+                              - target: SO_LEFT
+                                guard: sensors.left_lane_clear
+
+                          - name: SO_LEFT
+                            # Indicate left and change to the left lane
+                            on entry: |
+                              output.indicator('left')
+                              output.drive('change_lane_left')
+                            transitions:
+                              # Go to "SO_PASS" when Smarty has arrived in the left lane, switch the indicator off
+                              - target: SO_PASS
+                                guard: sensors.lane == 'left'
+                                action: output.indicator('off')
+
+                          - name: SO_PASS
+                            # Drive past the obstacle in the left lane
+                            on entry: output.drive('left_lane')
+                            transitions:
+                              # Go to "SO_RIGHT" when Smarty has passed the obstacle
+                              - target: SO_RIGHT
+                                event: obstacle_passed
+
+                          - name: SO_RIGHT
+                            # Indicate right and change to the right lane
+                            on entry: |
+                              output.indicator('right')
+                              output.drive('change_lane_right')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has arrived in the right lane
+                              - target: LANE_FOLLOW
+                                guard: sensors.lane == 'right'
+
+                      # -----------------------------------------------
+                      # 04c Crosswalk
+                      # -----------------------------------------------
+                      - name: CROSSWALK
+                        initial: CW_APPROACH
+                        states:
+                          - name: CW_APPROACH
+                            # Slow down before the crosswalk and watch the waiting areas
+                            on entry: output.drive('slow_down')
+                            transitions:
+                              # Go to the choice node "c_ped" when the waiting areas have been checked
+                              - target: c_ped
+                                event: waiting_areas_checked
+
+                          - name: c_ped
+                            transitions:
+                              # Go to "CW_STOP" if a pedestrian was detected
+                              - target: CW_STOP
+                                guard: sensors.pedestrian_detected
+                              # Go to "CW_PASS" if no pedestrian was detected
+                              - target: CW_PASS
+                                guard: not sensors.pedestrian_detected
+
+                          - name: CW_STOP
+                            # Stop before the crosswalk
+                            on entry: output.drive('stop_before_crosswalk')
+                            transitions:
+                              # Go to the choice node "c_clear" when Smarty has stood still for 3 s (counted from standstill)
+                              - target: c_clear
+                                guard: after(3) and sensors.standstill_time >= 3
+
+                          - name: c_clear
+                            transitions:
+                              # Go to "LANE_FOLLOW" if the pedestrian has left the crosswalk
+                              - target: LANE_FOLLOW
+                                guard: sensors.pedestrian_cleared
+                              # Go to "CW_WAIT" if the pedestrian is still on the crosswalk
+                              - target: CW_WAIT
+                                guard: not sensors.pedestrian_cleared
+
+                          - name: CW_WAIT
+                            # Stand still until the pedestrian has crossed
+                            on entry: output.drive('stand_still')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when the pedestrian has left the crosswalk
+                              - target: LANE_FOLLOW
+                                guard: sensors.pedestrian_cleared
+
+                          - name: CW_PASS
+                            # Drive over the crosswalk without stopping
+                            on entry: output.drive('drive_over_crosswalk')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has passed the crosswalk
+                              - target: LANE_FOLLOW
+                                event: crosswalk_passed
+
+                      # -----------------------------------------------
+                      # 04d Parking
+                      # -----------------------------------------------
+                      - name: PARKING
+                        initial: c_pk
+                        states:
+                          - name: c_pk
+                            transitions:
+                              # Go to "PK_EXIT" if Smarty is already in the parking spot (after RC_MODE)
+                              - target: PK_EXIT
+                                guard: sensors.element == 'parking_zone' and sensors.at_element
+                              # Go to "PK_SEARCH" if Smarty is in the parking zone but not in a parking spot yet
+                              - target: PK_SEARCH
+                                priority: low
+
+                          - name: PK_SEARCH
+                            # Stay in the right lane and look for a free parking spot
+                            on entry: output.drive('search_parking_spot')
+                            transitions:
+                              # Go to "PK_ENTER" when a parking spot is found on the right. Remember the side, indicate right
+                              - target: PK_ENTER
+                                event: parking_spot_found
+                                guard: event.side == 'right'
+                                action: |
+                                  parking_side = 'right'
+                                  output.indicator('right')
+                              # Go to "PK_ENTER" when a parking spot is found on the left. Remember the side, indicate left
+                              - target: PK_ENTER
+                                event: parking_spot_found
+                                guard: event.side == 'left'
+                                action: |
+                                  parking_side = 'left'
+                                  output.indicator('left')
+                              # Go to "LANE_FOLLOW" when Smarty leaves the parking zone without a free spot
+                              - target: LANE_FOLLOW
+                                event: parking_zone_exited
+
+                          - name: PK_ENTER
+                            # Park, the indicator is already set
+                            on entry: output.drive('park')
+                            transitions:
+                              # Go to "PK_PARKED" when Smarty is parked
+                              - target: PK_PARKED
+                                event: parked
+
+                          - name: PK_PARKED
+                            # Do not drive, switch the hazard lights on
+                            on entry: |
+                              output.drive('stand_still')
+                              output.indicator('hazard')
+                            transitions:
+                              # Go to "PK_EXIT" when the hazard lights have flashed once (duration: T_HAZARD_LIGHTS)
+                              - target: PK_EXIT
+                                guard: after(T_HAZARD_LIGHTS)
+
+                          - name: PK_EXIT
+                            # Indicate in the exit direction (opposite of the parking side) and leave the parking spot
+                            on entry: |
+                              output.indicator('right' if parking_side == 'left' else 'left')
+                              output.drive('leave_parking_spot')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has arrived in the right lane
+                              - target: LANE_FOLLOW
+                                guard: sensors.lane == 'right'
+
+                      # -----------------------------------------------
+                      # 04e Dynamic obstacle and no-passing zone
+                      # -----------------------------------------------
+                      - name: DYNAMIC_OBSTACLE
+                        initial: c_zone
+                        states:
+                          - name: c_zone
+                            transitions:
+                              # Go to "DO_PASS" if Smarty is already next to the obstacle (after RC_MODE). Takes precedence over the no-passing zone
+                              - target: DO_PASS
+                                guard: sensors.element == 'dynamic_obstacle' and sensors.at_element
+                                priority: high
+                              # Go to "DO_FOLLOW" if passing is not allowed (solid centre line)
+                              - target: DO_FOLLOW
+                                guard: sensors.no_passing
+                              # Go to "DO_CHECK" if passing is allowed
+                              - target: DO_CHECK
+                                guard: not sensors.no_passing
+
+                          - name: DO_FOLLOW
+                            # Follow the obstacle (30 cm distance)
+                            on entry: output.drive('follow')
+                            transitions:
+                              # Go to "DO_CHECK" when the no-passing zone ends and the obstacle is still ahead
+                              - target: DO_CHECK
+                                guard: not sensors.no_passing and sensors.obstacle_ahead
+                              # Go to "LANE_FOLLOW" when the no-passing zone ends and the obstacle is no longer detected
+                              - target: LANE_FOLLOW
+                                guard: not sensors.no_passing and not sensors.obstacle_ahead
+
+                          - name: DO_CHECK
+                            # Follow the obstacle until the left lane is clear
+                            on entry: output.drive('follow')
+                            transitions:
+                              # Go to "DO_LEFT" when the obstacle is still ahead and the left lane is clear
+                              - target: DO_LEFT
+                                guard: sensors.obstacle_ahead and sensors.left_lane_clear
+                              # Go to "LANE_FOLLOW" when the obstacle is no longer detected
+                              - target: LANE_FOLLOW
+                                guard: not sensors.obstacle_ahead
+
+                          - name: DO_LEFT
+                            # Indicate left and change to the left lane
+                            on entry: |
+                              output.indicator('left')
+                              output.drive('change_lane_left')
+                            transitions:
+                              # Go to "DO_PASS" when Smarty has arrived in the left lane, switch the indicator off
+                              - target: DO_PASS
+                                guard: sensors.lane == 'left'
+                                action: output.indicator('off')
+
+                          - name: DO_PASS
+                            # Overtake the obstacle in the left lane
+                            on entry: output.drive('left_lane')
+                            transitions:
+                              # Go to "DO_RIGHT" when Smarty has overtaken the obstacle
+                              - target: DO_RIGHT
+                                event: obstacle_passed
+
+                          - name: DO_RIGHT
+                            # Indicate right and change to the right lane
+                            on entry: |
+                              output.indicator('right')
+                              output.drive('change_lane_right')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has arrived in the right lane
+                              - target: LANE_FOLLOW
+                                guard: sensors.lane == 'right'
+
+                      # -----------------------------------------------
+                      # 04f Barred area
+                      # -----------------------------------------------
+                      - name: BARRED_AREA
+                        initial: c_ba
+                        states:
+                          - name: c_ba
+                            transitions:
+                              # Go to "BA_PASS" if Smarty is already next to the barred area (after RC_MODE)
+                              - target: BA_PASS
+                                guard: sensors.element == 'barred_area' and sensors.at_element
+                              # Go to "BA_CHECK" if the barred area is still ahead
+                              - target: BA_CHECK
+                                priority: low
+
+                          - name: BA_CHECK
+                            # Wait before the barred area and check for oncoming traffic
+                            on entry: output.drive('wait_before_barred_area')
+                            transitions:
+                              # Go to "BA_LEFT" when no oncoming traffic is detected
+                              - target: BA_LEFT
+                                guard: sensors.no_oncoming_traffic
+
+                          - name: BA_LEFT
+                            # Indicate left and change to the left lane
+                            on entry: |
+                              output.indicator('left')
+                              output.drive('change_lane_left')
+                            transitions:
+                              # Go to "BA_PASS" when Smarty has arrived in the left lane, switch the indicator off
+                              - target: BA_PASS
+                                guard: sensors.lane == 'left'
+                                action: output.indicator('off')
+
+                          - name: BA_PASS
+                            # Drive past the barred area in the left lane
+                            on entry: output.drive('left_lane')
+                            transitions:
+                              # Go to "BA_RIGHT" when Smarty has passed the barred area
+                              - target: BA_RIGHT
+                                event: barred_area_passed
+
+                          - name: BA_RIGHT
+                            # Indicate right and change to the right lane
+                            on entry: |
+                              output.indicator('right')
+                              output.drive('change_lane_right')
+                            transitions:
+                              # Go to "LANE_FOLLOW" when Smarty has arrived in the right lane
+                              - target: LANE_FOLLOW
+                                guard: sensors.lane == 'right'
+
+                  # ===================================================
+                  # 05 Mapping and Navigation
+                  # ===================================================
+                  - name: MAPPING
+                    # Drive the track freely in the right lane, record the map and landmarks
+                    on entry: output.drive('record_map')
+
+                  - name: NAVIGATION
+                    initial: NAV_PLAN
+                    states:
+                      - name: NAV_PLAN
+                        # Do not drive, find the shortest route to the next landmark
+                        on entry: |
+                          output.drive('stand_still')
+                          output.plan_route(target_id)
+                        transitions:
+                          # Go to "NAV_DRIVE_TO" when a route is found
+                          - target: NAV_DRIVE_TO
+                            event: route_found
+                          # Go to "NAV_EXPLORE" if no route is known yet
+                          - target: NAV_EXPLORE
+                            event: no_route_known
+
+                      - name: EN_ROUTE
+                        transitions:
+                          # Go to the choice node "c_done" when Smarty has passed the target landmark, select the next target (applies to "NAV_DRIVE_TO" and "NAV_EXPLORE")
+                          - target: c_done
+                            event: landmark_passed
+                            guard: event.id == target_id
+                            action: target_id = target_id + 1
+                        states:
+                          - name: NAV_DRIVE_TO
+                            # Follow the planned route
+                            on entry: output.drive('follow_route')
+                            # Switch the indicator off when leaving "NAV_DRIVE_TO"
+                            on exit: output.indicator('off')
+                            transitions:
+                              # Indicate when turning, internal transition (direction: 'left', 'right' or 'off')
+                              - event: turning
+                                action: output.indicator(event.direction)
+                          - name: NAV_EXPLORE
+                            # Explore the track and extend the map
+                            on entry: output.drive('explore_track')
+                            transitions:
+                              # Go to "NAV_PLAN" when the target landmark is in the map
+                              - target: NAV_PLAN
+                                event: landmark_mapped
+                                guard: event.id == target_id
+
+                      - name: c_done
+                        transitions:
+                          # Go to "NAV_PLAN" if there are landmarks left
+                          - target: NAV_PLAN
+                            guard: target_id <= sensors.last_landmark
+                          # Go to "STOPPED" if all landmarks have been visited
+                          - target: STOPPED
+                            guard: target_id > sensors.last_landmark
+
+              # =======================================================
+              # 02 RC Mode
+              # =======================================================
+              - name: RC_MODE
+                initial: c_debug
+                states:
+                  - name: c_debug
+                    transitions:
+                      # Go to "RC_BRAKE" if debug mode is not set (competition)
+                      - target: RC_BRAKE
+                        guard: not debug
+                      # Go to "RC_DEBUG" if debug mode was set at startup
+                      - target: RC_DEBUG
+                        guard: debug
+
+                  - name: RC_BRAKE
+                    # Brake immediately
+                    on entry: output.drive('brake_immediately')
+                    transitions:
+                      # Go to "RC_HOLD" when Smarty stands still
+                      - target: RC_HOLD
+                        guard: sensors.standstill_time > 0
+
+                  - name: RC_HOLD
+                    # Do not drive, the remote control is still locked
+                    on entry: output.drive('stand_still')
+                    transitions:
+                      # Go to "RC_DRIVE" after waiting 1 s
+                      - target: RC_DRIVE
+                        guard: after(1)
+
+                  - name: RC_DRIVE
+                    # Drive by remote control, 0.3 m/s at most
+                    on entry: output.drive('remote_limited')
+                    transitions:
+                      # Return to the last mode (history) when the remote control hands over
+                      - target: AUTONOMOUS_H
+                        guard: not sensors.remote_active
+
+                  - name: RC_DEBUG
+                    # Drive by remote control, no speed limit
+                    on entry: output.drive('remote_unlimited')
+                    transitions:
+                      # Return to the last mode (history) when the remote control hands over
+                      - target: AUTONOMOUS_H
+                        guard: not sensors.remote_active
+
+          # -----------------------------------------------------------
+          # 01 Parallel regions
+          # -----------------------------------------------------------
+          - name: SPEED_LIMIT
+            initial: NO_LIMIT
+            states:
+              - name: NO_LIMIT
+                # No speed limit
+                on entry: output.speed_limit(False)
+                transitions:
+                  # Go to "LIMIT_ACTIVE" when a speed limit sign is detected (not in Free Drive, signs are ignored there)
+                  - target: LIMIT_ACTIVE
+                    event: speed_limit_detected
+                    guard: mode != 'free_drive'
+              - name: LIMIT_ACTIVE
+                # Speed limit active
+                on entry: output.speed_limit(True)
+                transitions:
+                  # Go to "NO_LIMIT" when the end of the speed limit is detected
+                  - target: NO_LIMIT
+                    event: speed_limit_ended
+
+          - name: LAPS
+            initial: BEFORE_START
+            states:
+              - name: BEFORE_START
+                transitions:
+                  # Go to "LAP_1" when Smarty crosses the start line for the first time after the start box
+                  - target: LAP_1
+                    event: start_line_crossed
+              - name: LAP_1
+                transitions:
+                  # Go to "LAP_2" when Smarty crosses the start line
+                  - target: LAP_2
+                    event: start_line_crossed
+              - name: LAP_2
+                transitions:
+                  # Go to "LAP_3" when Smarty crosses the start line
+                  - target: LAP_3
+                    event: start_line_crossed
+              - name: LAP_3
+                transitions:
+                  # Send event "mission_goal_reached" when 3 laps are done, internal transition (Obstacle mode only)
+                  - event: start_line_crossed
+                    guard: mode == 'obstacle'
+                    action: send('mission_goal_reached')
+
+          - name: PARK_STATUS
+            initial: PARK_OPEN
+            states:
+              - name: PARK_OPEN
+                transitions:
+                  # Go to "PARK_DONE" when parking has started
+                  - target: PARK_DONE
+                    guard: active('PK_ENTER')
+              - name: PARK_DONE
+                transitions:
+                  # Go to "PARK_OPEN" when a new lap begins
+                  - target: PARK_OPEN
+                    event: start_line_crossed

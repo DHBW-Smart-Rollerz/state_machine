@@ -1,3 +1,2 @@
-numpy
-opencv_python
 rclpy
+sismic==1.6.14

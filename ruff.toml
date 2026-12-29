@@ -1,0 +1,3 @@
+# Same rules as the whole workspace. This file only makes the package its own ruff project,
+# so that pre-commit, the editor and the CI sort the imports of state_machine the same way.
+extend = "../../ruff.toml"
