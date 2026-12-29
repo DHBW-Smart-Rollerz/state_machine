@@ -1,0 +1,85 @@
+"""Step 1: store every message in RawData. Nothing is decided here."""
+
+from collections.abc import Callable
+from typing import Any
+
+import state_msgs.msg
+import std_msgs.msg
+
+from state_machine.input.raw_data import RawData, TrackedObject
+
+# Handed over to SmartyNode together with Subscribers.topics(). The keys are the names
+# of the parameters, so every topic can be changed in config/ros_params.yaml
+TOPICS = {
+    "rc_state_subscriber": "/remote/rc_state",
+    "drive_mode_subscriber": "/remote/drive_mode",
+    "velocity_subscriber": "/sensor/velocity",
+    "tracking_subscriber": "/tracking/state",
+    # TODO: Placeholders, nobody publishes the buttons yet
+    "ready_button_subscriber": "/buttons/ready",
+    "mode_clear_button_subscriber": "/buttons/mode_clear",
+    "stop_button_subscriber": "/buttons/stop",
+}
+
+
+class Subscribers:
+    """The callbacks of all subscribed topics."""
+
+    def __init__(self, raw: RawData):
+        """Remember where to store the messages.
+
+        Args:
+            raw: The data that is read by the input modules.
+        """
+        self._raw = raw
+
+    def topics(self) -> dict[str, tuple[Any, Callable[[Any], None], int | None]]:
+        """Return what SmartyNode needs to create the subscribers.
+
+        Returns:
+            Message type, callback and QoS depth (None for the default) by parameter.
+        """
+        return {
+            "rc_state_subscriber": (std_msgs.msg.UInt8, self._rc_state, None),
+            "drive_mode_subscriber": (std_msgs.msg.UInt8, self._drive_mode, None),
+            "velocity_subscriber": (std_msgs.msg.Float32, self._velocity, None),
+            "tracking_subscriber": (state_msgs.msg.State, self._tracking, None),
+            "ready_button_subscriber": (std_msgs.msg.Bool, self._ready, None),
+            "mode_clear_button_subscriber": (std_msgs.msg.Bool, self._mode_clear, None),
+            "stop_button_subscriber": (std_msgs.msg.Bool, self._stop, None),
+        }
+
+    def _rc_state(self, msg: std_msgs.msg.UInt8) -> None:
+        self._raw.rc_state = msg.data
+
+    def _drive_mode(self, msg: std_msgs.msg.UInt8) -> None:
+        self._raw.drive_mode = msg.data
+
+    def _velocity(self, msg: std_msgs.msg.Float32) -> None:
+        self._raw.velocity = msg.data
+
+    def _ready(self, msg: std_msgs.msg.Bool) -> None:
+        self._raw.ready_button = msg.data
+
+    def _mode_clear(self, msg: std_msgs.msg.Bool) -> None:
+        self._raw.mode_clear_button = msg.data
+
+    def _stop(self, msg: std_msgs.msg.Bool) -> None:
+        self._raw.stop_button = msg.data
+
+    def _tracking(self, msg: state_msgs.msg.State) -> None:
+        # The message always contains everything that is tracked, so replace the list.
+        # The IDs are sent as floating point numbers
+        self._raw.tracked_objects = [
+            TrackedObject(
+                tracked_id=int(obj.tracked_id),
+                class_id=int(obj.class_id),
+                x=obj.position_x,
+                y=obj.position_y,
+                velocity_x=obj.velocity_x,
+                velocity_y=obj.velocity_y,
+                confidence=obj.confidence,
+                width=obj.width,
+            )
+            for obj in msg.tracked_objects
+        ]

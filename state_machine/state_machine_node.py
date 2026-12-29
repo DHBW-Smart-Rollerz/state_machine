@@ -3,7 +3,7 @@
 import signal
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import rclpy
 from rclpy.clock import Clock
@@ -16,17 +16,23 @@ from sismic.io import import_from_yaml
 from smarty_utils.enums import NodeState
 from smarty_utils.smarty_node import SmartyNode
 
+from state_machine.input import subscribers
+from state_machine.input.controls import Controls, ControlsSettings
+from state_machine.input.raw_data import Event, RawData
 from state_machine.logic.interpreter import HarelInterpreter
 from state_machine.logic.sensors import Sensors
+from state_machine.output import output
 from state_machine.output.driving_orders import DrivingSettings
-from state_machine.output.output import PUBLISHERS, TOPICS, Output
+from state_machine.output.output import PUBLISHERS, Output
 
 TICK_PERIOD = 0.02  # seconds, 50 Hz
 
 # All parameters with their defaults. They can be changed in config/ros_params.yaml,
 # where "driving.right_lane_speed" is written as right_lane_speed below driving
 PARAMETERS = {
-    **TOPICS,
+    **subscribers.TOPICS,
+    **output.TOPICS,
+    **{f"controls.{name}": value for name, value in asdict(ControlsSettings()).items()},
     **{f"driving.{name}": value for name, value in asdict(DrivingSettings()).items()},
     # Let the remote control drive without a speed limit, never in the competition.
     # Not the parameter debug: that one is for logs and must not change the driving
@@ -34,6 +40,14 @@ PARAMETERS = {
     # Nobody activates the state machine, so it has to be active from the start
     "state": NodeState.ACTIVE.value,
 }
+
+
+class InputModule(Protocol):
+    """What Controls, Environment and Teams have in common."""
+
+    def tick(self, sensors: Sensors, active: set[str], time: float) -> list[Event]:
+        """Set fields and return events, see Controls.tick."""
+        ...
 
 
 class StateMachine(SmartyNode):
@@ -46,27 +60,26 @@ class StateMachine(SmartyNode):
 
     def __init__(self):
         """Load the statechart and start the timer."""
+        raw = RawData()
         super().__init__(
             "state_machine",
             "state_machine",
             node_parameters=dict(PARAMETERS),
+            subscribed_topics=subscribers.Subscribers(raw).topics(),
             published_topics=PUBLISHERS,
         )
-        # ROS has already checked that the types match the ones of the defaults
-        settings: dict[str, Any] = {
-            field.name: self.get_parameter(f"driving.{field.name}").value
-            for field in fields(DrivingSettings)
-        }
         self.sensors = Sensors()
         # SmartyNode has created the publishers as attributes, named like their keys
         self.output = Output(
             {key: getattr(self, key) for key in PUBLISHERS},
             self.sensors,
-            DrivingSettings(**settings),
+            self._load_settings(DrivingSettings, "driving"),
         )
-        # TODO: Controls, Environment and Teams follow in the next steps. Until then no
-        # event is sent and Smarty waits in MODE_SELECT
-        self.inputs = []
+        # TODO: Environment and Teams follow in the next steps. Until then Smarty does
+        # not know any lane and stands still after leaving the start box
+        self.inputs: list[InputModule] = [
+            Controls(raw, self._load_settings(ControlsSettings, "controls")),
+        ]
 
         # Sismic does not look at the time on its own, we set it in every tick. So all
         # guards of a tick see the same time, and the tests can control it
@@ -91,6 +104,17 @@ class StateMachine(SmartyNode):
         )
         self._last_time = self._time_source.now()
         self.create_timer(TICK_PERIOD, self._on_timer, clock=self._time_source)
+
+    def _load_settings[T: (ControlsSettings, DrivingSettings)](
+        self, cls: type[T], prefix: str
+    ) -> T:
+        """Fill a settings class with the parameters below the prefix."""
+        # ROS has already checked that the types match the ones of the defaults
+        values: dict[str, Any] = {
+            field.name: self.get_parameter(f"{prefix}.{field.name}").value
+            for field in fields(cls)
+        }
+        return cls(**values)
 
     def _on_timer(self) -> None:
         """Run one tick with the time that has passed since the last one."""

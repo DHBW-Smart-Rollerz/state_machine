@@ -8,6 +8,15 @@ state_machine:
     # Remote control without a speed limit, only for testing, never in the competition
     remote_unlimited: false
 
+    # Subscribed topics
+    rc_state_subscriber: "/remote/rc_state"
+    drive_mode_subscriber: "/remote/drive_mode"
+    velocity_subscriber: "/sensor/velocity"
+    tracking_subscriber: "/tracking/state"
+    ready_button_subscriber: "/buttons/ready" # placeholder
+    mode_clear_button_subscriber: "/buttons/mode_clear" # placeholder
+    stop_button_subscriber: "/buttons/stop" # placeholder
+
     # Published topics
     velocity_publisher: "/control/velocity/target"
     target_pose_publisher: "/path_planning/target/pose"
@@ -15,6 +24,13 @@ state_machine:
     direction_publisher: "/state_machine/path_planning/direction"
     lights_publisher: "/lights"
     debug_state_publisher: "/state_machine/debug/state"
+
+    # To be tuned on the track, explained in input/controls.py
+    controls:
+      standstill_speed: 0.02 # m/s
+      gate_distance: 500.0 # mm
+      gate_open_time: 0.5 # s
+      box_exit_time: 4.0 # s
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:
