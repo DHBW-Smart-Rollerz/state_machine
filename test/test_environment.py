@@ -187,7 +187,7 @@ def test_next_zone_may_begin_where_the_last_one_ends(bench):
 
 def test_expressway_waits_until_the_statechart_can_react(bench):
     bench.signs(FAST_TRACK=700.0)
-    assert bench.tick("SO_PASS") == []
+    assert bench.tick("SO_LEFT") == []
     bench.signs()
     assert bench.sensors.on_expressway
     assert bench.tick("LANE_FOLLOW") == ["expressway_detected"]
@@ -207,3 +207,19 @@ def test_forgets_the_zones_before_a_new_attempt(bench):
     assert not bench.sensors.no_passing
     assert not bench.sensors.on_expressway
     assert bench.tick() == []
+
+
+@pytest.mark.parametrize("sign", ["STOP", "GIVE_WAY", "CROSSWALK", "PARKING"])
+def test_expressway_ends_if_its_end_sign_was_missed(bench, sign):
+    bench.signs(FAST_TRACK=700.0)
+    bench.tick()
+    bench.signs(**{sign: 700.0})
+    assert bench.tick("EXPRESSWAY") == ["expressway_ended"]
+
+
+def test_other_signs_do_not_end_the_no_passing_zone(bench):
+    bench.signs(NO_OVERTAKING=700.0)
+    bench.tick()
+    bench.signs(STOP=300.0)
+    bench.tick()
+    assert bench.sensors.no_passing

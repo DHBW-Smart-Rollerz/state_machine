@@ -1,0 +1,304 @@
+"""Drives past obstacles in a small simulation, without ROS.
+
+The real statechart, environment and output work together here. Only the track, the
+camera and the car are simulated.
+"""
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from sismic.clock import SimulatedClock
+from sismic.io import import_from_yaml
+from smarty_utils.enums import OBJECTS, SIGNS
+
+from state_machine.input.environment import Environment
+from state_machine.input.raw_data import RawData, TrackedObject
+from state_machine.logic.interpreter import HarelInterpreter
+from state_machine.logic.sensors import Sensors
+from state_machine.output.driving_orders import DrivingSettings
+from state_machine.output.output import PUBLISHERS, Output
+
+CHART_PATH = Path(__file__).parents[1] / "config" / "smarty.yaml"
+TICK = 0.02
+LANES = {"right": 0.0, "left": 400.0}  # lateral position of the lane centres in mm
+FRONT, REAR, HALF_WIDTH = 260.0, 100.0, 100.0  # assumed size of the car around x = 0
+
+
+@dataclass
+class Box:
+    """An obstacle on the track. Oncoming ones have a negative speed."""
+
+    position: float  # mm along the track, edge that is closer to the start
+    lane: str = "right"
+    speed: float = 0.0  # mm/s
+    length: float = 300.0
+    width: float = 200.0
+
+
+class Simulation:
+    """A straight track with obstacles. The car follows every command at once."""
+
+    def __init__(self, *boxes: Box, settings: DrivingSettings | None = None):
+        self.boxes = list(boxes)
+        self.signs: dict[SIGNS, float] = {}
+        self.x = self.y = self.time = self.velocity = 0.0
+        self.raw = RawData()
+        self.sensors = Sensors()
+        self.sensors.mode = "obstacle"
+        self.publishers = {key: Mock() for key in PUBLISHERS}
+        self.output = Output(self.publishers, self.sensors, settings)
+        self.environment = Environment(self.raw)
+        self.clock = SimulatedClock()
+        self.chart = HarelInterpreter(
+            import_from_yaml(filepath=str(CHART_PATH)),
+            initial_context={
+                "sensors": self.sensors,
+                "output": self.output,
+                "debug": False,
+            },
+            clock=self.clock,
+        )
+        self.states: list[str] = []  # every state that was entered, in order
+        self.events: list[str] = []
+        self.chart.execute()
+        for event in ("ready", "gate_opened", "box_exited"):
+            self.chart.queue(event).execute()
+        assert "LANE_FOLLOW" in self.chart.configuration
+
+    def sent(self, key: str):
+        return self.publishers[key].publish.call_args.args[0].data
+
+    def sees(self, x: float, y: float) -> bool:
+        """The camera looks forward and sees nothing close to or beside the car."""
+        return 350 < x < 2500 and abs(y) < x
+
+    def look(self) -> list[TrackedObject]:
+        own = self.velocity * 1000
+        things = [
+            (OBJECTS.VEHICLE.value, box.position, LANES[box.lane], box.speed, box.width)
+            for box in self.boxes
+        ]
+        things += [
+            (sign.value, x, -300.0, 0.0, 100.0) for sign, x in self.signs.items()
+        ]
+        return [
+            TrackedObject(i, cls, x - self.x, y - self.y, speed - own, 0.0, 0.9, width)
+            for i, (cls, x, y, speed, width) in enumerate(things)
+            if self.sees(x - self.x, y - self.y)
+        ]
+
+    def tick(self) -> None:
+        self.time += TICK
+        self.raw.velocity = self.velocity
+        self.raw.tracked_objects = self.look()
+        self.raw.tracking_count += 1
+        self.raw.right_path = (0.0, -self.y / 1000)
+        self.raw.left_path = (0.0, (400 - self.y) / 1000)
+        self.raw.path_count += 1
+
+        before = set(self.chart.configuration)
+        events = self.environment.tick(self.sensors, before, self.time)
+        self.clock.time = self.time
+        for name, values in events:
+            self.events.append(name)
+            self.chart.queue(name, **values)
+        self.chart.execute(max_steps=100)
+        self.output.publish(self.chart.configuration)
+        self.states += [s for s in self.chart.configuration if s not in before]
+
+        self.velocity = self.sent("velocity_publisher")
+        self.x += self.velocity * 1000 * TICK
+        target = LANES[self.sent("goal_lane_publisher").removesuffix("_lane")]
+        step = self.velocity * 1000 * TICK * 0.5  # steers at most 27 degrees
+        self.y += max(-step, min(step, target - self.y))
+        for box in self.boxes:
+            box.position += box.speed * TICK
+            overlaps = (
+                self.x - REAR < box.position + box.length
+                and box.position < self.x + FRONT
+                and abs(self.y - LANES[box.lane]) < HALF_WIDTH + box.width / 2
+            )
+            assert not overlaps, (
+                f"crash at {self.x:.0f} mm in {self.chart.configuration}"
+            )
+
+    def run(self, seconds: float) -> None:
+        for _ in range(round(seconds / TICK)):
+            self.tick()
+
+    def is_back(self) -> bool:
+        return "LANE_FOLLOW" in self.chart.configuration and abs(self.y) < 100
+
+
+def test_passes_a_static_obstacle():
+    sim = Simulation(Box(3000))
+    sim.run(30)
+    # The left lane was already watched on the way, so there is no need to wait
+    order = ["SO_LEFT", "SO_PASS", "SO_RIGHT", "LANE_FOLLOW"]
+    assert [s for s in sim.states if s in order] == order
+    assert sim.events.count("static_obstacle_detected") == 1
+    assert sim.x > 6000
+
+
+def test_is_back_in_the_right_lane_within_2_m():
+    sim = Simulation(Box(3000, length=100))
+    while not (sim.x > 3000 and sim.is_back()):
+        sim.run(0.1)
+        assert sim.time < 60
+    assert sim.x - REAR < 3000 + 100 + 2000
+
+
+def test_static_obstacle_in_the_left_lane_does_not_stop_smarty():
+    sim = Simulation(Box(3000, lane="left"))
+    sim.run(20)
+    assert "OBSTACLE_EVASION" in sim.chart.configuration
+    assert "STATIC_OBSTACLE" not in sim.states
+
+
+def test_passes_between_static_obstacles_in_both_lanes():
+    # The smallest distance that the rules allow between two obstacles
+    sim = Simulation(Box(3000, length=300), Box(4300, lane="left"))
+    sim.run(40)
+    assert sim.is_back()
+    assert sim.x > 6000
+
+
+@pytest.mark.parametrize("gap", [1000, 1500, 2000])
+def test_passes_two_obstacles_in_the_right_lane(gap):
+    sim = Simulation(Box(3000, length=100), Box(3100 + gap))
+    sim.run(45)
+    assert sim.is_back()
+    assert sim.x > 3100 + gap
+
+
+def test_does_not_overtake_a_fast_obstacle():
+    sim = Simulation(Box(1000, speed=300))
+    sim.run(30)
+    assert "DYNAMIC_OBSTACLE" in sim.states
+    assert "DO_LEFT" not in sim.states
+
+
+def test_waits_for_oncoming_traffic():
+    sim = Simulation(Box(3000), Box(5000, lane="left", speed=-300))
+    while "SO_LEFT" not in sim.states:
+        sim.tick()
+        assert sim.time < 60
+    assert sim.boxes[1].position < sim.x  # it has passed us
+    sim.run(30)
+    assert sim.is_back()
+
+
+def test_overtakes_a_slow_dynamic_obstacle():
+    sim = Simulation(Box(2000, speed=200))
+    sim.run(60)
+    assert "DO_PASS" in sim.states
+    assert "SO_CHECK" not in sim.states
+    assert sim.is_back()
+    assert sim.x > sim.boxes[0].position
+
+
+def test_follows_in_the_no_passing_zone():
+    sim = Simulation(Box(2000, speed=200))
+    sim.signs = {SIGNS.NO_OVERTAKING: 1500, SIGNS.NO_OVERTAKING_LIFTED: 6000}
+    while sim.x < 5900:
+        sim.tick()
+        assert abs(sim.y) < 1  # never leaves the right lane
+        assert sim.boxes[0].position - sim.x - FRONT > 295
+        assert sim.time < 60
+    assert "DO_FOLLOW" in sim.states
+    sim.run(60)
+    assert sim.x > sim.boxes[0].position
+
+
+def test_does_not_pass_a_stopped_obstacle_in_the_no_passing_zone():
+    # It has never moved while we saw it, but the rules say that it is a dynamic one
+    sim = Simulation(Box(2000))
+    sim.signs = {SIGNS.NO_OVERTAKING: 900}
+    sim.run(20)
+    assert "DO_FOLLOW" in sim.chart.configuration
+    assert sim.y == 0
+
+
+def test_remembers_the_obstacle_when_it_leaves_the_image():
+    sim = Simulation(Box(3000))
+    # Pulling out moves the obstacle to the edge of a narrow image
+    sim.sees = lambda x, y: 350 < x < 2500 and abs(y) < 0.2 * x
+    sim.run(30)
+    assert sim.states.count("SO_LEFT") == 1
+    assert sim.is_back()
+    assert sim.x > 3000
+
+
+def test_gives_up_if_the_obstacle_is_faster():
+    sim = Simulation(Box(2000, speed=200))
+    while "DO_PASS" not in sim.states:
+        sim.tick()
+        assert sim.time < 60
+    sim.boxes[0].speed = 700
+    sim.run(20)
+    assert sim.is_back()
+
+
+def test_stands_at_a_distance_while_the_left_lane_is_blocked():
+    # A static obstacle right beside the other one never lets us pass
+    sim = Simulation(Box(3000), Box(3000, lane="left"))
+    sim.run(20)
+    assert sim.velocity == 0
+    assert 3000 - sim.x - FRONT == pytest.approx(400, abs=10)
+
+
+def test_does_not_trust_a_dead_tracking():
+    sim = Simulation()
+    sim.run(4)
+    assert sim.sensors.left_lane_clear
+    for _ in range(30):
+        sim.time += TICK
+        sim.raw.path_count += 1  # only the paths still arrive
+        sim.environment.tick(sim.sensors, {"LANE_FOLLOW"}, sim.time)
+    assert not sim.sensors.left_lane_clear
+
+
+def test_object_beside_the_track_is_ignored():
+    sim = Simulation()
+    # Parked in a parallel spot, 20 mm beside the right marking
+    LANES["parked"] = -320.0
+    sim.boxes = [Box(3000, lane="parked")]
+    sim.run(15)
+    del LANES["parked"]
+    assert "STATIC_OBSTACLE" not in sim.states
+
+
+def test_obstacle_with_a_new_id_is_still_the_same():
+    sim = Simulation(Box(3000))
+    look = sim.look
+    sim.look = lambda: [replace(obj, tracked_id=int(sim.time)) for obj in look()]
+    sim.run(30)
+    assert sim.states.count("SO_LEFT") == 1
+    assert sim.is_back()
+
+
+def test_forgets_the_obstacle_before_a_new_attempt():
+    sim = Simulation(Box(1000))
+    sim.run(0.5)
+    assert sim.sensors.element == "static_obstacle"
+    sim.environment.tick(sim.sensors, {"ARMED"}, sim.time)
+    assert sim.sensors.element is None
+    assert not sim.sensors.left_lane_clear
+
+
+def test_returns_after_remote_control_beside_the_obstacle():
+    sim = Simulation(Box(3000))
+    while not sim.sensors.at_element:
+        sim.tick()
+        assert sim.time < 60
+    sim.sensors.remote_active = True
+    sim.run(1)
+    sim.sensors.standstill_time = 1.0
+    sim.run(2)
+    sim.sensors.remote_active = False
+    sim.tick()
+    assert "SO_PASS" in sim.chart.configuration
+    sim.run(20)
+    assert sim.is_back()

@@ -103,3 +103,4 @@ class Subscribers:
             )
             for obj in msg.tracked_objects
         ]
+        self._raw.tracking_count += 1

@@ -66,3 +66,4 @@ def test_tracked_objects_are_replaced():
     ]
     receive(raw, "tracking_subscriber", State())
     assert raw.tracked_objects == []
+    assert raw.tracking_count == 2

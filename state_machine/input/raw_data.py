@@ -44,5 +44,6 @@ class RawData:
     left_path: tuple[float, ...] | None = None
     # Counts the messages with a path. So it can be noticed that no new ones arrive
     path_count: int = 0
-    # Everything the tracking sees at the moment
+    # Everything the tracking sees at the moment, and the number of its messages
     tracked_objects: list[TrackedObject] = field(default_factory=list)
+    tracking_count: int = 0

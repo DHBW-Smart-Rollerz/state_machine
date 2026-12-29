@@ -42,6 +42,21 @@ state_machine:
       speed_limit_distance: 500.0
       expressway_distance: 800.0
       no_passing_distance: 800.0
+      tracking_timeout: 0.5 # s
+      front_offset: 260.0 # mm, placeholder
+      # Obstacles, distances in mm
+      lane_width: 400.0
+      lane_overlap: 50.0
+      obstacle_distance: 900.0
+      blind_distance: 400.0
+      lost_distance: 1500.0
+      pass_distance: 600.0
+      moving_speed: 150.0 # mm/s
+      moving_time: 1.0 # s
+      overtaking_speed: 220.0 # mm/s, not above change_lane_speed
+      left_lane_distance: 2500.0
+      left_lane_time: 3.0 # s
+      obstacle_spacing: 1000.0
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:
