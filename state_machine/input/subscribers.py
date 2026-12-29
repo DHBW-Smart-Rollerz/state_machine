@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import geometry_msgs.msg
 import state_msgs.msg
 import std_msgs.msg
 
@@ -25,6 +26,18 @@ TOPICS = {
     # TODO: Placeholder, nobody detects the start line yet. We expect the distance from
     # the origin of all coordinates in mm, and no message while the line is not visible
     "start_line_subscriber": "/start_line/distance",
+    # TODO: Not merged yet, so far only on a branch of the parking repository
+    "parking_state_subscriber": "/parking/maneuver_state",
+    "parking_target_subscriber": "/parking/target_pose",
+    # TODO: Placeholders, our proposal for the navigation team
+    # One answer to every ID on navigation_target_publisher: is there a route to it?
+    "route_found_subscriber": "/navigation/route_found",
+    # One message with the ID for every landmark that Smarty passes
+    "landmark_passed_subscriber": "/navigation/landmark_passed",
+    # The IDs of all landmarks in the map, whenever a new one is added
+    "known_landmarks_subscriber": "/navigation/known_landmarks",
+    # "left" or "right" before turning, "off" afterwards
+    "turning_subscriber": "/navigation/turning",
 }
 
 
@@ -69,6 +82,28 @@ class Subscribers:
             "mode_clear_button_subscriber": (std_msgs.msg.Bool, self._mode_clear, None),
             "stop_button_subscriber": (std_msgs.msg.Bool, self._stop, None),
             "start_line_subscriber": (std_msgs.msg.Float32, self._start_line, None),
+            "parking_state_subscriber": (
+                std_msgs.msg.String,
+                self._parking_state,
+                None,
+            ),
+            "parking_target_subscriber": (
+                geometry_msgs.msg.PoseStamped,
+                self._parking_target,
+                None,
+            ),
+            "route_found_subscriber": (std_msgs.msg.Bool, self._route_found, None),
+            "landmark_passed_subscriber": (
+                std_msgs.msg.UInt8,
+                self._landmark_passed,
+                None,
+            ),
+            "known_landmarks_subscriber": (
+                std_msgs.msg.UInt8MultiArray,
+                self._known_landmarks,
+                None,
+            ),
+            "turning_subscriber": (std_msgs.msg.String, self._turning, None),
         }
 
     def _rc_state(self, msg: std_msgs.msg.UInt8) -> None:
@@ -108,6 +143,27 @@ class Subscribers:
     def _start_line(self, msg: std_msgs.msg.Float32) -> None:
         self._raw.start_line_distance = msg.data
         self._raw.start_line_count += 1
+
+    def _parking_state(self, msg: std_msgs.msg.String) -> None:
+        self._raw.parking_state = msg.data
+        self._raw.parking_state_count += 1
+
+    def _parking_target(self, msg: geometry_msgs.msg.PoseStamped) -> None:
+        self._raw.parking_target_y = msg.pose.position.y
+
+    def _route_found(self, msg: std_msgs.msg.Bool) -> None:
+        self._raw.route_found = msg.data
+        self._raw.route_count += 1
+
+    def _landmark_passed(self, msg: std_msgs.msg.UInt8) -> None:
+        self._raw.passed_landmark = msg.data
+        self._raw.landmark_count += 1
+
+    def _known_landmarks(self, msg: std_msgs.msg.UInt8MultiArray) -> None:
+        self._raw.known_landmarks = frozenset(msg.data)
+
+    def _turning(self, msg: std_msgs.msg.String) -> None:
+        self._raw.turning = msg.data
 
     def _tracking(self, msg: state_msgs.msg.State) -> None:
         # The message always contains everything that is tracked, so replace the list.

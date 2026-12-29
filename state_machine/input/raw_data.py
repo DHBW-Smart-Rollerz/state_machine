@@ -65,3 +65,20 @@ class RawData:
     # Distance to the start line in mm, and the number of the messages
     start_line_distance: float | None = None
     start_line_count: int = 0
+
+    # --- Parking ---
+    parking_state: str = ""  # what the parking node is doing, see teams.py
+    parking_state_count: int = 0
+    # How far the parking spot is to the left of Smarty, in mm
+    parking_target_y: float | None = None
+
+    # --- Navigation ---
+    # Last answer to the question for a route, and the number of answers
+    route_found: bool = False
+    route_count: int = 0
+    # ID of the landmark that was passed last, and how many were passed so far
+    passed_landmark: int | None = None
+    landmark_count: int = 0
+    # IDs of all landmarks in the map
+    known_landmarks: frozenset[int] = frozenset()
+    turning: str = "off"  # "left", "right" or "off"

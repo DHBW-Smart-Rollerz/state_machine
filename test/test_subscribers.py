@@ -1,9 +1,17 @@
 """Tests that every message arrives in RawData. Needs the messages, but no node."""
 
 import pytest
+from geometry_msgs.msg import Point, Pose, PoseStamped
 from state_msgs.msg import Float32ArrayStamped, State
 from state_msgs.msg import TrackedObject as TrackedObjectMsg
-from std_msgs.msg import Bool, Float32, Float32MultiArray, UInt8
+from std_msgs.msg import (
+    Bool,
+    Float32,
+    Float32MultiArray,
+    String,
+    UInt8,
+    UInt8MultiArray,
+)
 
 from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 from state_machine.input.subscribers import TOPICS, Subscribers
@@ -29,6 +37,19 @@ def test_every_topic_has_a_callback():
         ("ready_button_subscriber", Bool(data=True), "ready_button", True),
         ("mode_clear_button_subscriber", Bool(data=True), "mode_clear_button", True),
         ("stop_button_subscriber", Bool(data=True), "stop_button", True),
+        (
+            "parking_target_subscriber",
+            PoseStamped(pose=Pose(position=Point(x=900.0, y=-320.0))),
+            "parking_target_y",
+            -320.0,
+        ),
+        (
+            "known_landmarks_subscriber",
+            UInt8MultiArray(data=[2, 0]),
+            "known_landmarks",
+            frozenset({0, 2}),
+        ),
+        ("turning_subscriber", String(data="left"), "turning", "left"),
     ],
 )
 def test_simple_messages(key, msg, field, value):
@@ -83,6 +104,33 @@ def test_start_line():
     # The same value again is still a new measurement
     receive(raw, "start_line_subscriber", Float32(data=750.0))
     assert raw == RawData(start_line_distance=750.0, start_line_count=2)
+
+
+@pytest.mark.parametrize(
+    ("key", "msg", "expected"),
+    [
+        (
+            "parking_state_subscriber",
+            String(data="search"),
+            RawData(parking_state="search", parking_state_count=2),
+        ),
+        (
+            "route_found_subscriber",
+            Bool(data=True),
+            RawData(route_found=True, route_count=2),
+        ),
+        (
+            "landmark_passed_subscriber",
+            UInt8(data=3),
+            RawData(passed_landmark=3, landmark_count=2),
+        ),
+    ],
+)
+def test_counts_messages(key, msg, expected):
+    raw = RawData()
+    receive(raw, key, msg)
+    receive(raw, key, msg)
+    assert raw == expected
 
 
 def test_tracked_objects_are_replaced():

@@ -20,6 +20,7 @@ from state_machine.input import subscribers
 from state_machine.input.controls import Controls, ControlsSettings
 from state_machine.input.environment import Environment, EnvironmentSettings
 from state_machine.input.raw_data import Event, RawData
+from state_machine.input.teams import Teams
 from state_machine.logic.interpreter import HarelInterpreter
 from state_machine.logic.sensors import Sensors
 from state_machine.output import output
@@ -80,10 +81,10 @@ class StateMachine(SmartyNode):
             self.sensors,
             self._load_settings(DrivingSettings, "driving"),
         )
-        # TODO: Teams follows in one of the next steps
         self.inputs: list[InputModule] = [
             Controls(raw, self._load_settings(ControlsSettings, "controls")),
             Environment(raw, self._load_settings(EnvironmentSettings, "environment")),
+            Teams(raw),
         ]
 
         # Sismic does not look at the time on its own, we set it in every tick. So all

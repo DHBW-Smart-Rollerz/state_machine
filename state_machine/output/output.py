@@ -27,6 +27,8 @@ TOPICS = {
     "direction_publisher": "/state_machine/path_planning/direction",
     "lights_publisher": "/lights",
     "debug_state_publisher": "/state_machine/debug/state",
+    # TODO: Placeholder, our proposal for the navigation team, see input/subscribers.py
+    "navigation_target_publisher": "/navigation/target_landmark",
 }
 PUBLISHERS = {
     # key: (message type, QoS depth, None for the default of SmartyNode)
@@ -36,6 +38,7 @@ PUBLISHERS = {
     "direction_publisher": (std_msgs.msg.String, None),
     "lights_publisher": (std_msgs.msg.UInt8, None),
     "debug_state_publisher": (std_msgs.msg.String, None),
+    "navigation_target_publisher": (std_msgs.msg.UInt8, None),
 }
 
 LIGHTS = {
@@ -90,9 +93,9 @@ class Output:
         self._light = LIGHTS["off"]
         # Lane that was published last, kept while Smarty does not follow a lane
         self._goal_lane = GOAL_LANES["right"]
-        # TODO: Only stored. There is no topic for the colours of the modes and none to
-        # ask the navigation for a route yet
+        # TODO: Only stored, there is no topic for the colours of the modes yet
         self._light_code: tuple[str | None, bool] = (None, False)
+        # Landmark that the navigation has to be asked for, None if already done
         self._route_target: int | None = None
 
     # ---------------------------------------------------------------------------
@@ -172,6 +175,11 @@ class Output:
         self._send(
             "debug_state_publisher", std_msgs.msg.String(data=", ".join(active_states))
         )
+        if self._route_target is not None:
+            # Only once, because every question gets one answer
+            target = std_msgs.msg.UInt8(data=self._route_target)
+            self._send("navigation_target_publisher", target)
+            self._route_target = None
 
     def _target_pose(self, command: DrivingCommand) -> Vector3 | None:
         """Calculate the point on the path that the lateral control steers to.

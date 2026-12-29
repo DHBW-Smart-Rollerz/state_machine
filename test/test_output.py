@@ -56,9 +56,21 @@ def test_every_publisher_has_a_topic():
 def test_nothing_is_sent_before_the_end_of_the_tick(recorder):
     recorder.output.drive("right_lane")
     recorder.output.indicator("left")
+    recorder.output.plan_route(0)
     assert not any(p.publish.called for p in recorder.publishers.values())
     recorder.output.publish()
     assert all(p.publish.call_count == 1 for p in recorder.publishers.values())
+
+
+def test_asks_for_a_route_only_once(recorder):
+    target = recorder.publishers["navigation_target_publisher"].publish
+    recorder.output.publish()
+    assert not target.called
+    # 0 is the first landmark
+    recorder.output.plan_route(0)
+    assert recorder.sent("navigation_target_publisher") == 0
+    recorder.output.publish()
+    assert target.call_count == 1
 
 
 def test_only_the_last_order_of_a_tick_counts(recorder):

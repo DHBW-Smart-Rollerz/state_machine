@@ -20,6 +20,14 @@ state_machine:
     mode_clear_button_subscriber: "/buttons/mode_clear" # placeholder
     stop_button_subscriber: "/buttons/stop" # placeholder
     start_line_subscriber: "/start_line/distance" # placeholder
+    # Not merged yet in the parking repository
+    parking_state_subscriber: "/parking/maneuver_state"
+    parking_target_subscriber: "/parking/target_pose"
+    # Placeholders, explained in input/subscribers.py
+    route_found_subscriber: "/navigation/route_found"
+    landmark_passed_subscriber: "/navigation/landmark_passed"
+    known_landmarks_subscriber: "/navigation/known_landmarks"
+    turning_subscriber: "/navigation/turning"
 
     # Published topics
     velocity_publisher: "/control/velocity/target"
@@ -28,6 +36,7 @@ state_machine:
     direction_publisher: "/state_machine/path_planning/direction"
     lights_publisher: "/lights"
     debug_state_publisher: "/state_machine/debug/state"
+    navigation_target_publisher: "/navigation/target_landmark" # placeholder
 
     # To be tuned on the track, explained in input/controls.py
     controls:
