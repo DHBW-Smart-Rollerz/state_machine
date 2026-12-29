@@ -1,18 +1,135 @@
+"""The ROS node: runs the statechart 50 times per second."""
+
+import signal
+from dataclasses import asdict, fields
+from pathlib import Path
+from typing import Any
+
 import rclpy
+from rclpy.clock import Clock
+from rclpy.clock_type import ClockType
 from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
+from rclpy.utilities import ok, try_shutdown
+from sismic.clock import SimulatedClock
+from sismic.io import import_from_yaml
+from smarty_utils.enums import NodeState
 from smarty_utils.smarty_node import SmartyNode
+
+from state_machine.logic.interpreter import HarelInterpreter
+from state_machine.logic.sensors import Sensors
+from state_machine.output.driving_orders import DrivingSettings
+from state_machine.output.output import PUBLISHERS, TOPICS, Output
+
+TICK_PERIOD = 0.02  # seconds, 50 Hz
+
+# All parameters with their defaults. They can be changed in config/ros_params.yaml,
+# where "driving.right_lane_speed" is written as right_lane_speed below driving
+PARAMETERS = {
+    **TOPICS,
+    **{f"driving.{name}": value for name, value in asdict(DrivingSettings()).items()},
+    # Let the remote control drive without a speed limit, never in the competition.
+    # Not the parameter debug: that one is for logs and must not change the driving
+    "remote_unlimited": False,
+    # Nobody activates the state machine, so it has to be active from the start
+    "state": NodeState.ACTIVE.value,
+}
 
 
 class StateMachine(SmartyNode):
-    """State machine of the vehicle."""
+    """Connects the inputs, the statechart and the output.
+
+    Everything happens in one thread. The subscribers only store the messages, all
+    decisions are made in ``tick``. Never wait in there or in a callback, because
+    nothing else can run in the meantime.
+    """
 
     def __init__(self):
-        """Initialize the state machine."""
+        """Load the statechart and start the timer."""
         super().__init__(
             "state_machine",
             "state_machine",
-            node_parameters={"debug": False},
+            node_parameters=dict(PARAMETERS),
+            published_topics=PUBLISHERS,
         )
+        # ROS has already checked that the types match the ones of the defaults
+        settings: dict[str, Any] = {
+            field.name: self.get_parameter(f"driving.{field.name}").value
+            for field in fields(DrivingSettings)
+        }
+        self.sensors = Sensors()
+        # SmartyNode has created the publishers as attributes, named like their keys
+        self.output = Output(
+            {key: getattr(self, key) for key in PUBLISHERS},
+            self.sensors,
+            DrivingSettings(**settings),
+        )
+        # TODO: Controls, Environment and Teams follow in the next steps. Until then no
+        # event is sent and Smarty waits in MODE_SELECT
+        self.inputs = []
+
+        # Sismic does not look at the time on its own, we set it in every tick. So all
+        # guards of a tick see the same time, and the tests can control it
+        self.sim_clock = SimulatedClock()
+        chart_path = Path(self.package_path) / "config" / "smarty.yaml"
+        self.sm = HarelInterpreter(
+            import_from_yaml(filepath=str(chart_path)),
+            initial_context={
+                "sensors": self.sensors,
+                "output": self.output,
+                "debug": self.get_parameter("remote_unlimited").value,
+            },
+            clock=self.sim_clock,
+        )
+
+        # The steady clock never jumps, unlike the system time, which may be corrected
+        # while driving. Only a simulation or a rosbag brings its own time
+        self._time_source = (
+            self.get_clock()
+            if self.get_parameter("use_sim_time").value
+            else Clock(clock_type=ClockType.STEADY_TIME)
+        )
+        self._last_time = self._time_source.now()
+        self.create_timer(TICK_PERIOD, self._on_timer, clock=self._time_source)
+
+    def _on_timer(self) -> None:
+        """Run one tick with the time that has passed since the last one."""
+        now = self._time_source.now()
+        elapsed = (now - self._last_time).nanoseconds / 1e9
+        self._last_time = now
+        # A rosbag that is played in a loop jumps back, but Sismic raises a ValueError
+        # if the time runs backwards. Ignore the jump and go on from there
+        self.tick(self.sim_clock.time + max(0.0, elapsed))
+
+    def tick(self, time: float) -> None:
+        """Translate the messages, decide and act.
+
+        Step 1, storing the messages, was already done by the subscribers.
+
+        Args:
+            time: Seconds since the start of the node, must not decrease.
+        """
+        # 2. Translate. All inputs see the states from before this tick
+        active = set(self.sm.configuration)
+        events = []
+        for module in self.inputs:
+            events += module.tick(self.sensors, active, time)
+
+        # 3. Decide
+        self.sim_clock.time = time
+        for name, values in events:
+            self.sm.queue(name, **values)
+        # One event can cause several transitions. The limit only prevents that a
+        # mistake in the statechart blocks the node forever
+        self.sm.execute(max_steps=100)
+
+        # 4. Act
+        self.output.publish(self.sm.configuration)
+
+    def stop(self) -> None:
+        """Brake. Without this the car would keep the last speed when the node ends."""
+        self.output.drive("brake_immediately")
+        self.output.publish(self.sm.configuration)
 
 
 def main(args: list[str] | None = None) -> None:
@@ -21,7 +138,11 @@ def main(args: list[str] | None = None) -> None:
     Args:
         args: Command line arguments passed to rclpy.
     """
-    rclpy.init(args=args)
+    # By default rclpy closes all connections as soon as Ctrl+C is pressed, then stop()
+    # could not send anything. So let Python raise the KeyboardInterrupt instead
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    # Treat SIGTERM (kill, systemd) like Ctrl+C, it would end the node without braking
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = StateMachine()
 
     try:
@@ -29,9 +150,11 @@ def main(args: list[str] | None = None) -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Also reached if an exception ends the node
+        if ok():
+            node.stop()
         node.destroy_node()
-        # The ROS 2 launch system may have shut down the context already
-        rclpy.try_shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":

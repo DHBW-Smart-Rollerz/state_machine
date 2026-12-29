@@ -1,3 +1,38 @@
+# Parameters of the state machine. Every name must exist in PARAMETERS in
+# state_machine_node.py, ROS ignores unknown names without a message (checked by
+# test/test_node.py).
+
 state_machine:
   ros__parameters:
     debug: false
+    # Remote control without a speed limit, only for testing, never in the competition
+    remote_unlimited: false
+
+    # Published topics
+    velocity_publisher: "/control/velocity/target"
+    target_pose_publisher: "/path_planning/target/pose"
+    goal_lane_publisher: "/state_machine/goal_lane"
+    direction_publisher: "/state_machine/path_planning/direction"
+    lights_publisher: "/lights"
+    debug_state_publisher: "/state_machine/debug/state"
+
+    # To be tuned on the track, explained in output/driving_orders.py
+    driving:
+      # Speeds in m/s, always with a decimal point
+      start_box_speed: 0.2
+      free_drive_speed: 1.0
+      right_lane_speed: 0.5
+      left_lane_speed: 0.5
+      change_lane_speed: 0.2
+      expressway_speed: 0.5 # placeholder
+      slow_speed: 0.1
+      follow_speed: 0.3
+      remote_speed: 0.3
+      speed_limit: 0.83
+      # Distances in mm
+      lookahead: 0.0
+      line_gap: 80.0
+      obstacle_gap: 400.0
+      follow_gap: 300.0
+      # Speed in m/s per metre
+      follow_gain: 2.0

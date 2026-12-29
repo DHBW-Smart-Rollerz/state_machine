@@ -42,7 +42,7 @@ state_machine/                  ROS package
 ├── launch/
 │   └── state_machine.launch.py
 ├── state_machine/
-│   ├── node.py                 timer, Sismic clock, runs steps 2 to 4
+│   ├── state_machine_node.py   timer, Sismic clock, runs steps 2 to 4
 │   ├── input/
 │   │   ├── subscribers.py      step 1: subscribers
 │   │   ├── raw_data.py         step 1: latest data, dataclasses without ROS
@@ -59,14 +59,15 @@ state_machine/                  ROS package
 ```
 
 - Data flows in one direction only: `input` → `logic` → `output`. The only thing going back is
-  the list of active states, passed on by `node.py`. `input` and `output` never import each other.
-- ROS is used only in `node.py`, `subscribers.py`, `teams.py` and `output.py`. Everything else
+  the list of active states, passed on by `state_machine_node.py`. `input` and `output` never
+  import each other.
+- ROS is used only in `state_machine_node.py`, `subscribers.py`, `teams.py` and `output.py`. Everything else
   can be tested without ROS.
 - Every subfolder needs an `__init__.py`, otherwise `find_packages` does not install it.
 - The mandatory files of the package template come on top (`package.xml`, `setup.py`,
   `setup.cfg`, `requirements.txt`, `resource/`, CI). Delete the example model and `models/`.
 
-### One tick in `node.py`
+### One tick in `state_machine_node.py`
 
 `Controls`, `Environment` and `Teams` share the same function:
 
@@ -87,7 +88,7 @@ def tick(self, time: float) -> None:
     for name, values in events:  # 3 Decide
         self.sm.queue(name, **values)
     self.sm.execute(max_steps=100)
-    self.output.publish()  # 4 Act
+    self.output.publish(self.sm.configuration)  # 4 Act
 ```
 
 Never wait in `tick()` or in callbacks: no `time.sleep()`, no waiting loops.
@@ -337,9 +338,8 @@ pre-commit run --all-files
 - **Turning right:** `pathplanning` sets the same value for `left` and `right`
   (`crossing_state = -1`), probably a bug. It also reads the direction topic only if its
   parameter `crossing_interference` is on (default: off).
-- **`debug` for the remote control:** `SmartyNode` already has a parameter `debug` for logs and
-  debug images. Better use a separate parameter, otherwise enabling logs also removes the speed
-  limit.
+- **`debug` for the remote control:** solved, `debug` of the YAML is set by the separate parameter
+  `remote_unlimited`. The parameter `debug` of `SmartyNode` is only for logs.
 - **`T_HAZARD_LIGHTS`** in the YAML (1 s) is a placeholder.
 
 ## Do not copy from the old code

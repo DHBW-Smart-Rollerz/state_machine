@@ -39,7 +39,7 @@ class Car:
         self.tick()
 
     def tick(self, *events: str, wait: float = 0.02, **sensors: object) -> None:
-        """Do what node.py does in one tick: set fields, send events, decide."""
+        """Do what state_machine_node.py does in one tick: set fields, send events, decide."""
         for name, value in sensors.items():
             setattr(self.sensors, name, value)
         self.clock.time += wait
@@ -78,7 +78,7 @@ def test_every_sensor_field_in_the_chart_exists():
 
 def test_misspelled_sensor_field_raises():
     with pytest.raises(AttributeError):
-        Sensors().left_lane_claer = True
+        Sensors().left_lane_claer = True  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_ready_is_ignored_without_a_mode(car):

@@ -1,7 +1,7 @@
 """The methods that smarty.yaml calls as ``output.<name>`` and their publishers."""
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Literal, Protocol
 
 import numpy as np
@@ -70,7 +70,7 @@ class Output:
 
     def __init__(
         self,
-        publishers: dict[str, Publisher],
+        publishers: Mapping[str, Publisher],
         sensors: Sensors,
         settings: DrivingSettings | None = None,
     ):
@@ -141,7 +141,7 @@ class Output:
         self._route_target = target_id
 
     # ---------------------------------------------------------------------------
-    # Called by node.py
+    # Called by state_machine_node.py
     # ---------------------------------------------------------------------------
 
     def publish(self, active_states: Iterable[str] = ()) -> None:

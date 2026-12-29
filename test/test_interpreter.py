@@ -1,5 +1,7 @@
 """Tests that outer transitions win over inner ones, see HarelInterpreter."""
 
+from types import SimpleNamespace
+
 import pytest
 from sismic.io import import_from_yaml
 
@@ -29,18 +31,21 @@ statechart:
 """
 
 
-def run(outer: str, inner: str, **context: bool) -> HarelInterpreter:
-    """Enter INNER, then update the context, send 'go' and take a single step.
+def run(
+    outer: str, inner: str, *, a: bool = False, b: bool = False
+) -> HarelInterpreter:
+    """Enter INNER, then change the guards, send 'go' and take a single step.
 
     Only one step, because the outer transition would still fire in the next one and
     hide that the inner one was taken first.
     """
     chart = import_from_yaml(CHART.format(outer=outer, inner=inner))
-    interpreter = HarelInterpreter(chart, initial_context=dict.fromkeys(context, False))
+    flags = SimpleNamespace(a=False, b=False)
+    interpreter = HarelInterpreter(chart, initial_context={"flags": flags})
     interpreter.execute()
     assert "INNER" in interpreter.configuration
 
-    interpreter.context.update(context)
+    flags.a, flags.b = a, b
     interpreter.queue("go")
     interpreter.execute_once()
     return interpreter
@@ -50,9 +55,9 @@ def run(outer: str, inner: str, **context: bool) -> HarelInterpreter:
     ("outer", "inner"),
     [
         pytest.param("event: go", "event: go", id="both with an event"),
-        pytest.param("guard: a", "guard: b", id="both with a guard"),
-        pytest.param("event: go", "guard: b", id="outer event, inner guard"),
-        pytest.param("guard: a", "event: go", id="outer guard, inner event"),
+        pytest.param("guard: flags.a", "guard: flags.b", id="both with a guard"),
+        pytest.param("event: go", "guard: flags.b", id="outer event, inner guard"),
+        pytest.param("guard: flags.a", "event: go", id="outer guard, inner event"),
     ],
 )
 def test_outer_transition_wins(outer, inner):
@@ -60,9 +65,9 @@ def test_outer_transition_wins(outer, inner):
     assert "OUTER_WON" in interpreter.configuration
 
 
-@pytest.mark.parametrize("inner", ["event: go", "guard: b"])
+@pytest.mark.parametrize("inner", ["event: go", "guard: flags.b"])
 def test_inner_transition_fires_if_outer_guard_is_false(inner):
-    interpreter = run("guard: a", inner, a=False, b=True)
+    interpreter = run("guard: flags.a", inner, a=False, b=True)
     assert "INNER_WON" in interpreter.configuration
 
 
@@ -78,16 +83,17 @@ def test_event_is_kept_while_a_guard_fires():
           - name: A
             transitions:
               - target: B
-                guard: ready
+                guard: flags.a
           - name: B
             transitions:
               - target: C
                 event: go
           - name: C
     """)
-    interpreter = HarelInterpreter(chart, initial_context={"ready": False})
+    flags = SimpleNamespace(a=False)
+    interpreter = HarelInterpreter(chart, initial_context={"flags": flags})
     interpreter.execute()
-    interpreter.context["ready"] = True
+    flags.a = True
     interpreter.queue("go")
     interpreter.execute(max_steps=10)
     assert "C" in interpreter.configuration
