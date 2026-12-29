@@ -39,5 +39,10 @@ class RawData:
     ready_button: bool = False
     mode_clear_button: bool = False
     stop_button: bool = False
+    # Centre of each lane as polynomial y(x) in metres, highest power first
+    right_path: tuple[float, ...] | None = None
+    left_path: tuple[float, ...] | None = None
+    # Counts the messages with a path. So it can be noticed that no new ones arrive
+    path_count: int = 0
     # Everything the tracking sees at the moment
     tracked_objects: list[TrackedObject] = field(default_factory=list)

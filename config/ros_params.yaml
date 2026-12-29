@@ -13,6 +13,8 @@ state_machine:
     drive_mode_subscriber: "/remote/drive_mode"
     velocity_subscriber: "/sensor/velocity"
     tracking_subscriber: "/tracking/state"
+    right_path_subscriber: "/path_planning/target/right"
+    left_path_subscriber: "/path_planning/target/left"
     ready_button_subscriber: "/buttons/ready" # placeholder
     mode_clear_button_subscriber: "/buttons/mode_clear" # placeholder
     stop_button_subscriber: "/buttons/stop" # placeholder
@@ -31,6 +33,11 @@ state_machine:
       gate_distance: 500.0 # mm
       gate_open_time: 0.5 # s
       box_exit_time: 4.0 # s
+
+    # To be tuned on the track, explained in input/environment.py
+    environment:
+      path_timeout: 0.5 # s
+      lane_tolerance: 100.0 # mm
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:

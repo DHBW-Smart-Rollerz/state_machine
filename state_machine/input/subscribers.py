@@ -15,6 +15,8 @@ TOPICS = {
     "drive_mode_subscriber": "/remote/drive_mode",
     "velocity_subscriber": "/sensor/velocity",
     "tracking_subscriber": "/tracking/state",
+    "right_path_subscriber": "/path_planning/target/right",
+    "left_path_subscriber": "/path_planning/target/left",
     # TODO: Placeholders, nobody publishes the buttons yet
     "ready_button_subscriber": "/buttons/ready",
     "mode_clear_button_subscriber": "/buttons/mode_clear",
@@ -44,6 +46,16 @@ class Subscribers:
             "drive_mode_subscriber": (std_msgs.msg.UInt8, self._drive_mode, None),
             "velocity_subscriber": (std_msgs.msg.Float32, self._velocity, None),
             "tracking_subscriber": (state_msgs.msg.State, self._tracking, None),
+            "right_path_subscriber": (
+                state_msgs.msg.Float32ArrayStamped,
+                self._right_path,
+                None,
+            ),
+            "left_path_subscriber": (
+                state_msgs.msg.Float32ArrayStamped,
+                self._left_path,
+                None,
+            ),
             "ready_button_subscriber": (std_msgs.msg.Bool, self._ready, None),
             "mode_clear_button_subscriber": (std_msgs.msg.Bool, self._mode_clear, None),
             "stop_button_subscriber": (std_msgs.msg.Bool, self._stop, None),
@@ -66,6 +78,14 @@ class Subscribers:
 
     def _stop(self, msg: std_msgs.msg.Bool) -> None:
         self._raw.stop_button = msg.data
+
+    def _right_path(self, msg: state_msgs.msg.Float32ArrayStamped) -> None:
+        self._raw.right_path = tuple(msg.data)
+        self._raw.path_count += 1
+
+    def _left_path(self, msg: state_msgs.msg.Float32ArrayStamped) -> None:
+        self._raw.left_path = tuple(msg.data)
+        self._raw.path_count += 1
 
     def _tracking(self, msg: state_msgs.msg.State) -> None:
         # The message always contains everything that is tracked, so replace the list.
