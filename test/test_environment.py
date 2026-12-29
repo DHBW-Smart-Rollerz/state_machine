@@ -1,12 +1,19 @@
-"""Tests of the lanes, without ROS."""
+"""Tests of the lanes and the zones, without ROS."""
 
 import math
+from pathlib import Path
 
 import pytest
+from sismic.io import import_from_yaml
+from smarty_utils.enums import SIGNS
 
 from state_machine.input.environment import Environment
-from state_machine.input.raw_data import RawData
+from state_machine.input.raw_data import RawData, TrackedObject
 from state_machine.logic.sensors import Sensors
+
+CHART = import_from_yaml(
+    filepath=str(Path(__file__).parents[1] / "config" / "smarty.yaml")
+)
 
 
 class Bench:
@@ -24,9 +31,26 @@ class Bench:
         self.raw.left_path = left
         self.raw.path_count += 1
 
-    def tick(self, wait=0.02):
+    def tick(self, *states, wait=0.02):
         self.time += wait
-        return self.environment.tick(self.sensors, {"LANE_FOLLOW"}, self.time)
+        events = self.environment.tick(
+            self.sensors, set(states or ["LANE_FOLLOW", "NO_LIMIT"]), self.time
+        )
+        # The statechart ignores unknown events without a message
+        assert {name for name, _ in events} <= set(CHART.events_for())
+        return [name for name, _ in events]
+
+    def signs(self, **distances):
+        """Show signs, given by name and distance ahead. They stand on the right."""
+        self.raw.tracked_objects = [
+            TrackedObject(i, SIGNS[name].value, x, -250.0, 0.0, 0.0, 0.9, 100.0)
+            for i, (name, x) in enumerate(distances.items())
+        ]
+
+    def drive(self, distance, *states):
+        """Drive a distance in mm at 0.5 m/s and return all events."""
+        self.raw.velocity = 0.5
+        return [e for _ in range(round(distance / 10)) for e in self.tick(*states)]
 
 
 @pytest.fixture
@@ -97,3 +121,89 @@ def test_contradicting_paths_are_no_lane(bench):
     bench.see((0.0,), (0.05,))
     bench.tick()
     assert bench.sensors.lane is None
+
+
+def test_far_signs_are_ignored(bench):
+    bench.signs(SPEED_LIMIT_30=600.0, FAST_TRACK=900.0, NO_OVERTAKING=900.0)
+    assert bench.tick() == []
+    assert not bench.sensors.no_passing
+    assert not bench.sensors.on_expressway
+
+
+def test_speed_limit(bench):
+    bench.signs(SPEED_LIMIT_30=400.0)
+    assert bench.tick() == ["speed_limit_detected"]
+    # Still visible, but the statechart already knows it
+    assert bench.tick("LANE_FOLLOW", "LIMIT_ACTIVE") == []
+    bench.signs()
+    assert bench.drive(2000, "LIMIT_ACTIVE") == []
+    bench.signs(SPEED_LIMIT_30_LIFTED=300.0)
+    assert bench.tick("LIMIT_ACTIVE") == []
+    bench.signs()
+    assert bench.drive(280, "LIMIT_ACTIVE") == []
+    assert "speed_limit_ended" in bench.drive(40, "LIMIT_ACTIVE")
+
+
+def test_no_passing_ends_only_when_the_sign_is_reached(bench):
+    bench.signs(NO_OVERTAKING=700.0)
+    bench.tick()
+    assert bench.sensors.no_passing
+    # The first estimate of the distance is wrong and gets corrected
+    bench.signs(NO_OVERTAKING_LIFTED=200.0)
+    bench.tick()
+    bench.signs(NO_OVERTAKING_LIFTED=500.0)
+    bench.tick()
+    bench.signs()
+    bench.drive(480)
+    assert bench.sensors.no_passing
+    bench.drive(40)
+    assert not bench.sensors.no_passing
+
+
+def test_zone_does_not_end_while_standing_still(bench):
+    bench.signs(NO_OVERTAKING=700.0)
+    bench.tick()
+    bench.signs(NO_OVERTAKING_LIFTED=300.0)
+    bench.raw.velocity = 0.0
+    bench.tick()
+    bench.signs()
+    for _ in range(500):
+        bench.tick()
+    assert bench.sensors.no_passing
+
+
+def test_next_zone_may_begin_where_the_last_one_ends(bench):
+    bench.signs(NO_OVERTAKING=700.0)
+    bench.tick()
+    bench.signs(NO_OVERTAKING_LIFTED=20.0, NO_OVERTAKING=20.0)
+    bench.tick()
+    # The tracking still reports both signs for a while after they were passed
+    bench.signs(NO_OVERTAKING_LIFTED=-10.0, NO_OVERTAKING=-10.0)
+    bench.drive(100)
+    bench.signs()
+    bench.drive(1000)
+    assert bench.sensors.no_passing
+
+
+def test_expressway_waits_until_the_statechart_can_react(bench):
+    bench.signs(FAST_TRACK=700.0)
+    assert bench.tick("SO_PASS") == []
+    bench.signs()
+    assert bench.sensors.on_expressway
+    assert bench.tick("LANE_FOLLOW") == ["expressway_detected"]
+    assert bench.tick("EXPRESSWAY") == []
+    bench.signs(FAST_TRACK_LIFTED=100.0)
+    bench.tick("EXPRESSWAY")
+    bench.signs()
+    assert "expressway_ended" in bench.drive(120, "EXPRESSWAY")
+    assert not bench.sensors.on_expressway
+
+
+def test_forgets_the_zones_before_a_new_attempt(bench):
+    bench.signs(SPEED_LIMIT_30=300.0, FAST_TRACK=300.0, NO_OVERTAKING=300.0)
+    bench.tick("STOPPED")
+    bench.signs()
+    bench.tick("ARMED")
+    assert not bench.sensors.no_passing
+    assert not bench.sensors.on_expressway
+    assert bench.tick() == []

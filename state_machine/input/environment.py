@@ -1,11 +1,12 @@
-"""Step 2: what is on the track. So far only the lanes, the elements follow."""
+"""Step 2: what is on the track. So far lanes and zones, the elements follow."""
 
 import math
 from dataclasses import dataclass
 
 import numpy as np
+from smarty_utils.enums import SIGNS
 
-from state_machine.input.raw_data import Event, RawData
+from state_machine.input.raw_data import Event, RawData, TrackedObject
 from state_machine.logic.sensors import Lane, Sensors
 
 
@@ -20,6 +21,62 @@ class EnvironmentSettings:
     # centre of the lane, in mm. Half of the space beside the car: (400 - 200) / 2
     # TODO: 200 mm is an assumed width of the car, measure it
     lane_tolerance: float = 100.0
+    # Signs further away than this are ignored, in mm
+    speed_limit_distance: float = 500.0
+    expressway_distance: float = 800.0
+    no_passing_distance: float = 800.0
+
+
+class Zone:
+    """A part of the track between two signs, e.g. a speed limit.
+
+    It begins as soon as the first sign is close, but only ends when Smarty has reached
+    the second one. Otherwise we would already overtake in front of the end sign, where
+    the centre line is still solid.
+    """
+
+    def __init__(self, begin: SIGNS, end: SIGNS, distance: float):
+        """Start outside of the zone.
+
+        Args:
+            begin: Sign at the beginning.
+            end: Sign at the end.
+            distance: Signs further away than this are ignored, in mm.
+        """
+        self._begin = begin.value
+        self._end = end.value
+        self._distance = distance
+        self.active = False
+        # Reading of the distance counter at the end sign, None if it was not seen yet
+        self._ends_at: float | None = None
+
+    def reset(self) -> None:
+        """Forget everything, a new attempt starts."""
+        self.active = False
+        self._ends_at = None
+
+    def update(self, objects: list[TrackedObject], driven: float) -> None:
+        """Look for both signs.
+
+        Args:
+            objects: Everything the tracking sees at the moment.
+            driven: Reading of the distance counter in mm.
+        """
+        near = {
+            obj.class_id: obj
+            for obj in objects
+            if math.hypot(obj.x, obj.y) < self._distance
+        }
+        # The sign leaves the image before we reach it. So remember where it stands, and
+        # correct it as long as it is visible
+        if self._end in near:
+            self._ends_at = driven + near[self._end].x
+        if self._ends_at is not None and driven >= self._ends_at:
+            self.active = False
+            self._ends_at = None
+        # Checked last, because the next zone may begin where this one ends
+        if self._begin in near:
+            self.active = True
 
 
 class Environment:
@@ -37,13 +94,23 @@ class Environment:
         # Number of the last path message and when it was noticed
         self._path_count = 0
         self._path_time = -math.inf
+        # Distance counter in mm and the time it was last updated
+        self._driven = 0.0
+        self._last_time: float | None = None
 
-    def tick(
-        self,
-        sensors: Sensors,
-        active: set[str],  # noqa: ARG002 - needed as soon as the elements are added
-        time: float,
-    ) -> list[Event]:
+        s = self._settings
+        self._speed_limit = Zone(
+            SIGNS.SPEED_LIMIT_30, SIGNS.SPEED_LIMIT_30_LIFTED, s.speed_limit_distance
+        )
+        self._expressway = Zone(
+            SIGNS.FAST_TRACK, SIGNS.FAST_TRACK_LIFTED, s.expressway_distance
+        )
+        # TODO: Nobody detects the solid centre line yet, so the signs have to be enough
+        self._no_passing = Zone(
+            SIGNS.NO_OVERTAKING, SIGNS.NO_OVERTAKING_LIFTED, s.no_passing_distance
+        )
+
+    def tick(self, sensors: Sensors, active: set[str], time: float) -> list[Event]:
         """Set the fields of the statechart and collect the events of this tick.
 
         Args:
@@ -54,9 +121,43 @@ class Environment:
         Returns:
             The events that happened since the last tick.
         """
+        self._count_distance(time)
         self._update_lanes(sensors, time)
-        # TODO: Signs, lines, obstacles and pedestrians follow in the next steps
-        return []
+        events = self._update_zones(sensors, active)
+        # TODO: Intersections, obstacles, barred areas, crosswalks and the parking zone
+        # follow in the next steps
+        return events
+
+    def _count_distance(self, time: float) -> None:
+        """Add up how far Smarty has driven."""
+        if self._last_time is not None and self._raw.velocity is not None:
+            # m/s * s = m -> mm
+            self._driven += self._raw.velocity * (time - self._last_time) * 1000
+        self._last_time = time
+
+    def _update_zones(self, sensors: Sensors, active: set[str]) -> list[Event]:
+        """Look for the signs of all zones and report changes to the statechart."""
+        for zone in (self._speed_limit, self._expressway, self._no_passing):
+            if "ARMED" in active:
+                zone.reset()
+            else:
+                zone.update(self._raw.tracked_objects, self._driven)
+        sensors.no_passing = self._no_passing.active
+        sensors.on_expressway = self._expressway.active
+
+        # Compare with the active states instead of reporting every sign once. So
+        # nothing is lost if a sign appears while the statechart cannot react to it,
+        # e.g. the expressway during an overtaking manoeuvre
+        events: list[Event] = []
+        if self._speed_limit.active and "NO_LIMIT" in active:
+            events.append(("speed_limit_detected", {}))
+        if not self._speed_limit.active and "LIMIT_ACTIVE" in active:
+            events.append(("speed_limit_ended", {}))
+        if self._expressway.active and "LANE_FOLLOW" in active:
+            events.append(("expressway_detected", {}))
+        if not self._expressway.active and "EXPRESSWAY" in active:
+            events.append(("expressway_ended", {}))
+        return events
 
     def _update_lanes(self, sensors: Sensors, time: float) -> None:
         """Pass on the paths and find out which lane Smarty is in."""

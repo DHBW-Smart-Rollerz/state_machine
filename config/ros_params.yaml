@@ -38,6 +38,10 @@ state_machine:
     environment:
       path_timeout: 0.5 # s
       lane_tolerance: 100.0 # mm
+      # Signs further away are ignored, in mm
+      speed_limit_distance: 500.0
+      expressway_distance: 800.0
+      no_passing_distance: 800.0
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:
