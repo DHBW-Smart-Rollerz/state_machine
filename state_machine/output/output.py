@@ -1,9 +1,12 @@
 """The methods that smarty.yaml calls as ``output.<name>`` and their publishers."""
 
+import math
 from collections.abc import Iterable
 from typing import Literal, Protocol
 
+import numpy as np
 import std_msgs.msg
+from geometry_msgs.msg import Vector3
 from smarty_utils.enums import Light, Location
 
 from state_machine.logic.sensors import Sensors
@@ -19,6 +22,7 @@ Indicator = Literal["off", "left", "right", "hazard"]
 # names of the parameters, so every topic can be changed in config/ros_params.yaml
 TOPICS = {
     "velocity_publisher": "/control/velocity/target",
+    "target_pose_publisher": "/path_planning/target/pose",
     "goal_lane_publisher": "/state_machine/goal_lane",
     "direction_publisher": "/state_machine/path_planning/direction",
     "lights_publisher": "/lights",
@@ -27,6 +31,7 @@ TOPICS = {
 PUBLISHERS = {
     # key: (message type, QoS depth, None for the default of SmartyNode)
     "velocity_publisher": (std_msgs.msg.Float32, None),
+    "target_pose_publisher": (Vector3, None),
     "goal_lane_publisher": (std_msgs.msg.String, None),
     "direction_publisher": (std_msgs.msg.String, None),
     "lights_publisher": (std_msgs.msg.UInt8, None),
@@ -73,13 +78,14 @@ class Output:
 
         Args:
             publishers: One publisher for every key in PUBLISHERS.
-            sensors: The fields that are also read by the statechart. The output only
-                needs the distance, to stop at the right place.
+            sensors: The fields that are also read by the statechart. The output needs
+                the distance to stop at the right place and the paths to steer.
             settings: Speeds and distances of the driving orders, None for the defaults.
         """
         self._publishers = publishers
         self._sensors = sensors
-        self._orders = DrivingOrders(settings)
+        self._settings = settings or DrivingSettings()
+        self._orders = DrivingOrders(self._settings)
         self._limit_active = False
         self._light = LIGHTS["off"]
         # Lane that was published last, kept while Smarty does not follow a lane
@@ -150,16 +156,46 @@ class Output:
         if command.lane is not None:
             self._goal_lane = GOAL_LANES[command.lane]
 
-        self._send("velocity_publisher", std_msgs.msg.Float32(data=_velocity(command)))
+        velocity = _velocity(command)
+        pose = self._target_pose(command)
+        if pose is None:
+            # Without a path we cannot steer, so do not drive blindly either. The
+            # lateral control keeps the last pose
+            velocity = 0.0
+        else:
+            self._send("target_pose_publisher", pose)
+
+        self._send("velocity_publisher", std_msgs.msg.Float32(data=velocity))
         self._send("goal_lane_publisher", std_msgs.msg.String(data=self._goal_lane))
         self._send("direction_publisher", std_msgs.msg.String(data=command.direction))
         self._send("lights_publisher", std_msgs.msg.UInt8(data=self._light.value))
         self._send(
             "debug_state_publisher", std_msgs.msg.String(data=", ".join(active_states))
         )
-        # TODO: Nobody publishes /path_planning/target/pose, which the lateral control
-        # needs to steer. Decide whether this node or the path planning calculates it.
-        # command.lane is None means straight ahead, the old pose for that was 0, 0, 0
+
+    def _target_pose(self, command: DrivingCommand) -> Vector3 | None:
+        """Calculate the point on the path that the lateral control steers to.
+
+        This is only done here until the path planning takes over.
+
+        Args:
+            command: What to do in this tick.
+
+        Returns:
+            x and y in metres and the heading of the path in degrees as z. None if the
+            path of the lane is unknown.
+        """
+        if command.lane is None:
+            return Vector3()  # all zero, the lateral control then steers straight ahead
+        # TODO: "both" uses the right lane until the path planning can use both lanes
+        left = command.lane == "left"
+        coefficients = self._sensors.left_path if left else self._sensors.right_path
+        if coefficients is None:
+            return None
+        path = np.poly1d(coefficients)
+        x = self._settings.lookahead / 1000  # mm -> m
+        heading = math.degrees(math.atan(path.deriv()(x)))
+        return Vector3(x=x, y=float(path(x)), z=heading)
 
     def _send(self, key: str, msg: object) -> None:
         """Publish a message with the publisher of the given key."""

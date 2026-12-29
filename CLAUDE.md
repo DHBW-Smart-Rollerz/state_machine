@@ -172,6 +172,7 @@ control drives without a speed limit).
 | `pedestrian_cleared` | `False` | pedestrian has left the crosswalk | Environment |
 | `last_landmark` | `0` | highest known landmark ID | Teams |
 | `distance` | `None` | mm from the front edge to the stop line, crosswalk, barred area or obstacle. Used only by the output, not by the YAML | Environment |
+| `right_path`, `left_path` | `None` | centre of the lane as polynomial in metres, highest power first. Used only by the output, not by the YAML | Environment |
 
 ### Events
 
@@ -325,7 +326,7 @@ pre-commit run --all-files
   detection is set to 0 in its configuration. So far the old state machine activated all of them.
   We decided that this is no longer our job, so someone else has to do it. Likewise: who sends
   `/control/active` to the lateral control?
-- **Target pose:** do we still calculate it, or does path planning take over?
+- **Target pose:** we calculate it for now (`output.py`), path planning takes over later.
 - **Buttons:** there are no topics yet for Ready, Mode Clear and Stop.
 - **Mapping:** `DriveMode` has no value for it.
 - **Light code:** `Light` only knows indicators. The team still has to decide the colour per mode.

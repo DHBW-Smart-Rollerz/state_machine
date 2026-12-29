@@ -72,8 +72,8 @@ def test_every_sensor_field_in_the_chart_exists():
     used = set(re.findall(r"sensors\.(\w+)", CHART_PATH.read_text()))
     known = {field.name for field in fields(Sensors)}
     assert used <= known
-    # distance is only for the output. Any other unused field would be a mistake
-    assert known - used == {"distance"}
+    # These are only for the output. Any other unused field would be a mistake
+    assert known - used == {"distance", "right_path", "left_path"}
 
 
 def test_misspelled_sensor_field_raises():

@@ -12,6 +12,8 @@
   <depend>setup_utils</depend>
   <depend>smarty_utils</depend>
   <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>python3-numpy</depend>
 
   <test_depend>python3-pytest</test_depend>
 

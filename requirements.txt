@@ -1,2 +1,3 @@
+numpy
 rclpy
 sismic==1.6.14

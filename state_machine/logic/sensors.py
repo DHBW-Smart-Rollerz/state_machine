@@ -67,6 +67,10 @@ class Sensors:
     # Distance in mm from the front edge to the stop line, crosswalk, barred area or
     # obstacle. Not read by the statechart, only by the output to brake in time
     distance: float | None = None
+    # Centre of each lane as polynomial y(x) in metres, coefficients with the highest
+    # power first. None if it is unknown. Also only read by the output, to steer
+    right_path: tuple[float, ...] | None = None
+    left_path: tuple[float, ...] | None = None
 
     # --- Set by input/teams.py ---
     # Highest landmark ID that is known so far

@@ -11,6 +11,7 @@ from smarty_utils.enums import Light
 
 from state_machine.logic.interpreter import HarelInterpreter
 from state_machine.logic.sensors import Sensors
+from state_machine.output.driving_orders import DrivingSettings
 from state_machine.output.output import PUBLISHERS, TOPICS, Output
 
 CHART_PATH = Path(__file__).parents[1] / "config" / "smarty.yaml"
@@ -21,8 +22,15 @@ class Recorder:
 
     def __init__(self):
         self.publishers = {key: Mock() for key in PUBLISHERS}
-        self.sensors = Sensors()
+        # Straight lanes, the left one 400 mm beside the right one
+        self.sensors = Sensors(right_path=(0.0, 0.0), left_path=(0.0, 0.4))
         self.output = Output(self.publishers, self.sensors)
+
+    def pose(self) -> tuple[float, float, float]:
+        """Publish and return the target pose that was sent last."""
+        self.output.publish()
+        msg = self.publishers["target_pose_publisher"].publish.call_args.args[0]
+        return (msg.x, msg.y, msg.z)
 
     def sent(self, key: str) -> object:
         """Publish and return the value of the message that was sent by a publisher."""
@@ -99,6 +107,47 @@ def test_keeps_the_goal_lane_while_standing_still(recorder):
     recorder.output.publish()
     recorder.output.drive("brake_immediately")
     assert recorder.sent("goal_lane_publisher") == "left_lane"
+
+
+@pytest.mark.parametrize(
+    ("order", "y"),
+    [("right_lane", 0.0), ("both_lanes", 0.0), ("change_lane_left", 0.4)],
+)
+def test_steers_to_the_path_of_the_lane(recorder, order, y):
+    recorder.output.drive(order)
+    assert recorder.pose() == (0.0, y, 0.0)
+
+
+def test_target_pose_in_a_curve():
+    # y = 0.5 x² + 1 x + 0.1, so at x = 1 m: y = 1.6 and slope = 2
+    sensors = Sensors(right_path=(0.5, 1.0, 0.1))
+    publishers = {key: Mock() for key in PUBLISHERS}
+    output = Output(publishers, sensors, DrivingSettings(lookahead=1000.0))
+    output.drive("right_lane")
+    output.publish()
+    pose = publishers["target_pose_publisher"].publish.call_args.args[0]
+    assert (pose.x, pose.y) == pytest.approx((1.0, 1.6))
+    assert pose.z == pytest.approx(63.435, abs=0.001)  # degrees, not radians
+
+
+@pytest.mark.parametrize("order", ["straight", "brake_immediately"])
+def test_steers_straight_ahead_without_a_lane(recorder, order):
+    recorder.sensors.right_path = (1.0, 0.3)
+    recorder.output.drive(order)
+    assert recorder.pose() == (0.0, 0.0, 0.0)
+
+
+def test_does_not_drive_blindly_if_the_path_is_unknown(recorder):
+    recorder.sensors.right_path = None
+    recorder.output.drive("right_lane")
+    assert recorder.sent("velocity_publisher") == 0.0
+    recorder.publishers["target_pose_publisher"].publish.assert_not_called()
+
+
+def test_leaves_the_start_box_without_a_path(recorder):
+    recorder.sensors.right_path = None
+    recorder.output.drive("straight")
+    assert recorder.sent("velocity_publisher") == pytest.approx(0.2)
 
 
 def test_direction_at_the_intersection(recorder):

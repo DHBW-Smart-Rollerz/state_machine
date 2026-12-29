@@ -39,6 +39,11 @@ class DrivingSettings:
     # Sign "30" at a scale of 1:10
     speed_limit: float = 0.83
 
+    # Point of the path that the lateral control aims at, in mm from the origin of the
+    # path. Larger is smoother, but cuts curves. The control itself assumes that the
+    # front axle is at 260 mm
+    lookahead: float = 0.0
+
     # --- Distances from the front edge of Smarty ---
     # Rules: stand at most 150 mm before a stop line or a crosswalk
     line_gap: float = 80.0
