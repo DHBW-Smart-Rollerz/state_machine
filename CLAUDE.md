@@ -4,10 +4,12 @@ ROS 2 node (Jazzy, Python 3.12) for the model car Smarty of team DHBW Smart Roll
 CAuDri-Challenge (2026 rules, but Free Drive uses both lanes as in the 2027 rules).
 The node replaces the old YASMIN state machine.
 
-**Status:** Only `config/smarty.yaml` is finished, the complete driving logic as a statechart.
-Everything else is written from scratch. The facts about topics and values were collected on
-2026-12-28 from the old state machine (branch `jazzy`) and from `smarty_utils`, `tracking`,
-`pathplanning` and `crossing-detection`.
+**Status (2026-12-29):** All files of the folder structure exist and are tested without the car,
+nothing was driven on the real car yet. Free Drive and Obstacle Evasion are complete except for
+parking. Parking, mapping and navigation stand still, because their driving orders are placeholders
+(0 m/s). What is missing is listed under "Open points" and marked with `TODO` in the code. The
+facts about topics and values were collected on 2026-12-28 and 29 from the old state machine (branch
+`jazzy`) and from `smarty_utils`, `tracking`, `pathplanning`, `crossing-detection` and `parking`.
 
 ## How we want to work
 
@@ -61,8 +63,8 @@ state_machine/                  ROS package
 - Data flows in one direction only: `input` → `logic` → `output`. The only thing going back is
   the list of active states, passed on by `state_machine_node.py`. `input` and `output` never
   import each other.
-- ROS is used only in `state_machine_node.py`, `subscribers.py`, `teams.py` and `output.py`. Everything else
-  can be tested without ROS.
+- ROS is used only in `state_machine_node.py`, `subscribers.py` and `output.py`. Everything else
+  can be tested without ROS. The messages of the other teams also arrive in `subscribers.py`.
 - Every subfolder needs an `__init__.py`, otherwise `find_packages` does not install it.
 - The mandatory files of the package template come on top (`package.xml`, `setup.py`,
   `setup.cfg`, `requirements.txt`, `resource/`, CI). Delete the example model and `models/`.
@@ -82,7 +84,7 @@ def tick(
 def tick(self, time: float) -> None:
     active = set(self.sm.configuration)
     events = []
-    for module in (self.controls, self.environment, self.teams):  # 2 Translate
+    for module in self.inputs:  # 2 Translate: Controls, Environment, Teams
         events += module.tick(self.sensors, active, time)
     self.sim_clock.time = time  # SimulatedClock
     for name, values in events:  # 3 Decide
@@ -150,7 +152,8 @@ Other things to know:
 ## What `smarty.yaml` needs from outside
 
 `initial_context` of the interpreter: `sensors`, `output` and `debug` (bool, if `True` the remote
-control drives without a speed limit).
+control drives without a speed limit). `debug` is set by our parameter `remote_unlimited`. The
+parameter `debug` of `SmartyNode` is only for logs.
 
 ### `sensors` (`logic/sensors.py`)
 
@@ -161,7 +164,7 @@ control drives without a speed limit).
 | `standstill_time` | `0.0` | seconds at standstill, `0.0` while driving | Controls |
 | `lane` | `'right'` | lane that Smarty is **completely** in: `right`, `left`, otherwise `None` | Environment |
 | `element` | `None` | next element ahead of or beside Smarty: `intersection`, `static_obstacle`, `dynamic_obstacle`, `barred_area`, `crosswalk`, `parking_zone` | Environment |
-| `at_element` | `False` | Smarty is beside the element or already in it | Environment |
+| `at_element` | `False` | Smarty is beside the element or already in it. For `parking_zone`: Smarty is in a parking spot | Environment |
 | `right_lane_clear` | `True` | right lane ahead of and beside Smarty is clear | Environment |
 | `left_lane_clear` | `False` | true only once checked and clear | Environment |
 | `no_oncoming_traffic` | `False` | true only once checked and clear | Environment |
@@ -180,8 +183,8 @@ control drives without a speed limit).
 | Module | Events |
 |---|---|
 | Controls | `ready`, `mode_clear`, `stop_button`, `gate_opened`, `box_exited` |
-| Environment | `intersection_detected`, `intersection_type_detected(type)`, `turn_sign_detected(direction)`, `intersection_exited`, `static_obstacle_detected`, `dynamic_obstacle_detected`, `obstacle_passed`, `barred_area_detected`, `barred_area_passed`, `crosswalk_detected`, `waiting_areas_checked`, `crosswalk_passed`, `parking_zone_detected`, `expressway_detected`, `expressway_ended`, `speed_limit_detected`, `speed_limit_ended`, `start_line_crossed` |
-| Teams | `parking_spot_found(side)`, `parked`, `parking_zone_exited`, `route_found`, `no_route_known`, `landmark_passed(id)`, `landmark_mapped(id)`, `turning(direction)` |
+| Environment | `intersection_detected`, `intersection_type_detected(type)`, `turn_sign_detected(direction)`, `intersection_exited`, `static_obstacle_detected`, `dynamic_obstacle_detected`, `obstacle_passed`, `barred_area_detected`, `barred_area_passed`, `crosswalk_detected`, `waiting_areas_checked`, `crosswalk_passed`, `parking_zone_detected`, `parking_zone_exited`, `expressway_detected`, `expressway_ended`, `speed_limit_detected`, `speed_limit_ended`, `start_line_crossed` |
+| Teams | `parking_spot_found(side)`, `parked`, `route_found`, `no_route_known`, `landmark_passed(id)`, `landmark_mapped(id)`, `turning(direction)` |
 
 `type`: `stop_line`, `give_way_line`, `no_line`. `direction`, `side`: `left`, `right`
 (`turning` also `off`). `mission_goal_reached` is sent only by the YAML itself.
@@ -189,8 +192,10 @@ control drives without a speed limit).
 Rules:
 
 - Report buttons as edges (one press, one event), debounce `gate_opened` against dropouts.
-- Report each element only once (remember `tracked_id`), at most one per tick. Elements on the
-  track never overlap.
+- Derive events from the state, not from a single moment: `Environment` remembers the next element
+  and sends its event in every tick in which the active state can react to it. So no event gets
+  lost and Smarty never gets stuck. Report at most one element per tick, they never overlap.
+- The parking zone has no end sign. It ends when the next element or obstacle follows.
 - Send the events that start an element (`intersection_detected`, `crosswalk_detected`, …) only
   while `LANE_FOLLOW` or `FD_DRIVE` is active, otherwise hold them back.
 - Send `turn_sign_detected` and `intersection_type_detected` only while `X_APPROACH` is active,
@@ -217,8 +222,8 @@ The YAML calls these methods. They only store the request, it is sent at the end
 
 ### Driving orders (`output/driving_orders.py`)
 
-Speeds are starting values from the old state machine, "open" means: ask us. An active speed limit
-applies on top. Add a test that every order in the YAML exists in the table.
+Speeds are starting values, to be tuned in `config/ros_params.yaml` (`driving`). "Placeholder"
+means: still to be decided, ask us. An active speed limit applies on top.
 
 | Order | Behaviour | Speed in m/s |
 |---|---|---|
@@ -226,9 +231,9 @@ applies on top. Add a test that every order in the YAML exists in the table.
 | `straight` | straight out of the start box | 0.2 |
 | `both_lanes` | Free Drive, both lanes allowed | 1.0 |
 | `right_lane` | keep to the right lane | 0.5 |
-| `left_lane` | past the obstacle or barred area | 0.3 |
+| `left_lane` | past the obstacle or barred area | 0.5 (trial) |
 | `change_lane_left`, `change_lane_right` | change to the other lane | 0.2 |
-| `expressway` | right lane, possibly faster | open |
+| `expressway` | right lane, possibly faster | 0.5 (placeholder) |
 | `cross_straight`, `cross_left`, `cross_right` | cross the intersection | 0.1 |
 | `slow_down` | approach slowly | 0.1 |
 | `drive_over_crosswalk` | cross without stopping | 0.1 |
@@ -236,10 +241,12 @@ applies on top. Add a test that every order in the YAML exists in the table.
 | `follow` | keep 300 mm distance based on `sensors.distance` | at most 0.3 |
 | `remote_limited` | remote control steers | at most 0.3 |
 | `remote_unlimited` | remote control steers, debug only | no limit |
-| `search_parking_spot`, `park`, `leave_parking_spot` | clarify with the parking team | open |
-| `record_map`, `follow_route`, `explore_track` | clarify with the navigation team | open |
+| `search_parking_spot`, `park`, `leave_parking_spot` | clarify with the parking team | 0 (placeholder) |
+| `record_map`, `follow_route`, `explore_track` | clarify with the navigation team | 0 (placeholder) |
 
 ## Topics
+
+All topics are parameters in `config/ros_params.yaml`.
 
 ### Input
 
@@ -251,6 +258,19 @@ applies on top. Add a test that every order in the YAML exists in the table.
 | `/tracking/state` | state_msgs/State | list of `TrackedObject`: signs and objects |
 | `/path_planning/target/left`, `/right` | state_msgs/Float32ArrayStamped | polynomial of the left / right **lane centre** |
 | `/crossing_detection/result` | Float32MultiArray | 6 values per line: `CrossingLineType`, x1, y1, x2, y2, confidence |
+| `/parking/maneuver_state` | String | `search`, `stopping`, `executing 1/3`, `parked`. Not merged yet, see open points |
+| `/parking/target_pose` | PoseStamped | parking spot in mm, y > 0 is on the left. Not merged yet |
+
+Placeholders, nobody publishes these yet:
+
+| Topic | Type | Content |
+|---|---|---|
+| `/buttons/ready`, `/buttons/mode_clear`, `/buttons/stop` | Bool | `true` while the button is pressed |
+| `/start_line/distance` | Float32 | distance to the start line in mm, only while it is visible |
+| `/navigation/route_found` | Bool | one answer to every `/navigation/target_landmark` |
+| `/navigation/landmark_passed` | UInt8 | ID, one message per landmark passed |
+| `/navigation/known_landmarks` | UInt8MultiArray | IDs of all landmarks in the map |
+| `/navigation/turning` | String | `left` or `right` before turning, `off` afterwards |
 
 - **`TrackedObject`:** `tracked_id`, `class_id`, `position_x/y`, `velocity_x/y`, `confidence`,
   `width`. All float64, positions in mm, x forward, y to the left. `class_id` is a value from
@@ -259,7 +279,8 @@ applies on top. Add a test that every order in the YAML exists in the table.
   obstacle has `velocity_x` ≈ −own speed.
 - **Polynomials:** highest power first, pass directly to `np.poly1d`. The comment "low-to-high"
   in the old code is wrong. Calculated in metres.
-- **Lines:** points in mm. While crossing detection is inactive it sends empty lists.
+- **Lines:** points in mm. While crossing detection is inactive it sends empty lists. If it loses
+  the line, it repeats the last position for a while, so an identical line is no new measurement.
 
 ### Output
 
@@ -270,7 +291,8 @@ applies on top. Add a test that every order in the YAML exists in the table.
 | `/state_machine/goal_lane` | String | `left_lane` or `right_lane` (`Location`) |
 | `/state_machine/path_planning/direction` | String | `left`, `right`, `straight` |
 | `/lights` | UInt8 | `Light`: 0 normal, 1 right, 2 left, 3 hazard lights |
-| `/state_machine/debug/state` | String | active state |
+| `/state_machine/debug/state` | String | names of all active states |
+| `/navigation/target_landmark` | UInt8 | placeholder: ask for the route to this landmark, once per question |
 
 So far the old state machine calculated the target pose from the polynomial of the target lane
 (`_ref_point_controller` in `state_machine_node.py`). When driving straight it was `0, 0, 0`.
@@ -284,23 +306,12 @@ So far the old state machine calculated the target pose from the polynomial of t
   GIVE_WAY 17, PRIORITY 18, PEDESTRIAN_ISLAND 19
 - `CrossingLineType`: EGO_SOLID 0 (stop line), EGO_DOTTED 1 (give-way line), then OPP, RIGHT, LEFT
 
-### Thresholds from the old state machine
+### Thresholds
 
-Starting values for `config/ros_params.yaml`, to be tuned on the track.
-
-| What | Value |
-|---|---|
-| Intersection detected | 600 mm |
-| Crosswalk, barred area, parking zone, expressway, no-passing zone detected | 800 mm |
-| Obstacle ahead | 900 mm |
-| Speed limit and turn sign | 500 mm |
-| Left lane clear / oncoming traffic | nothing closer than 2500 mm for 3 s |
-| Obstacle with priority | 750 mm |
-| Watch pedestrians | 1200 mm, 3 s |
-| Minimum confidence of lines | 0.5 |
-| Lane width | 400 mm |
-| Speed limit 30 | 0.83 m/s |
-| Start box exited | after 4 s |
+All thresholds are in `config/ros_params.yaml` and have to be tuned on the track. What they mean is
+explained in the settings classes: `ControlsSettings`, `EnvironmentSettings`, `DrivingSettings`.
+Three of them are only guessed: `front_offset`, `rear_offset` and the width of the car behind
+`lane_tolerance`.
 
 ## Package and commands
 
@@ -316,30 +327,63 @@ pre-commit run --all-files
 - Use the base class `SmartyNode` from `smarty_utils.smarty_node`: topics as parameters,
   `node_parameters`, `subscribed_topics`, `published_topics`. Default QoS is `depth=1`.
   It already provides `debug`, `state`, `active` and `reset()`, do not override these names.
-- Add `sismic==1.6.14` to `requirements.txt`.
+- `requirements.txt` pins `sismic==1.6.14`.
 - `setup.py` installs `config/`. Load `smarty.yaml` via
   `get_package_share_directory("state_machine")`.
 - Ruff requires type annotations and Google docstrings.
 
 ## Open points (don't guess, ask)
 
+Car and embedded board:
+
+- **Size of the car:** measure `front_offset` (260 mm), `rear_offset` (100 mm) and the width
+  (200 mm). They decide where Smarty stops at a line.
+- **Buttons:** there are no topics yet for Ready, Mode Clear and Stop.
+- **Remote control:** is the target speed a limit or the speed to reach? Until this is clear we send
+  0 and the board has to enforce the 0.3 m/s.
+- **Light code:** `Light` only knows indicators. The team still has to decide the colour per mode.
+
+Other nodes:
+
 - **Who activates the other nodes?** `SmartyNode` starts with `state` 0 (inactive), and crossing
   detection is set to 0 in its configuration. So far the old state machine activated all of them.
   We decided that this is no longer our job, so someone else has to do it. Likewise: who sends
-  `/control/active` to the lateral control?
+  `/control/active` to the lateral control? Without crossing detection Smarty stops up to 280 mm
+  before the line (150 mm are allowed) and recognises an intersection only by its signs.
+- **Start line:** nobody detects it. Until then no laps are counted, so the mission only ends when
+  the time is over or the Stop button is pressed, and Smarty would park only once.
+- **QR code at the gate, type of the centre line:** nobody provides these yet. A STOP sign closer
+  than 500 mm counts as the closed gate, and the no-passing zone is recognised by its signs.
+- **Camera angle:** with only 90 degrees Smarty sees crossing traffic very late.
 - **Target pose:** we calculate it for now (`output.py`), path planning takes over later.
-- **Buttons:** there are no topics yet for Ready, Mode Clear and Stop.
-- **Mapping:** `DriveMode` has no value for it.
-- **Light code:** `Light` only knows indicators. The team still has to decide the colour per mode.
-- **QR code at the gate, start line, type of the centre line:** nobody provides these yet.
-  The old code treated a STOP sign closer than 500 mm as a closed gate.
-- **Parking and navigation:** no topics for us yet. `parking` only sends a debug image,
-  `navigation` was still the empty package template when we last looked.
+- **Both lanes in Free Drive:** we send `both_lanes` as goal lane, but `Location` has no value for
+  it. Until path planning knows it, Smarty stays in the right lane.
 - **Turning right:** `pathplanning` sets the same value for `left` and `right`
   (`crossing_state = -1`), probably a bug. It also reads the direction topic only if its
   parameter `crossing_interference` is on (default: off).
-- **`debug` for the remote control:** solved, `debug` of the YAML is set by the separate parameter
-  `remote_unlimited`. The parameter `debug` of `SmartyNode` is only for logs.
+- **Lane width:** `pathplanning` completes a missing line with 0.7 m instead of about 0.4 m.
+
+Parking (branch `feat/spot-tracking-duplicates` of the `parking` repository):
+
+- `parking_enabled` is `false`: Smarty drives through the parking zone without stopping. Only
+  switch it on once the parking orders drive.
+- **Who drives?** `parking_maneuver_node` sends to `/control/velocity/target` all the time, like we
+  do.
+- **Start:** it searches as soon as it is started, not when we enter the parking zone, and it stays
+  in `parked` after the first time.
+- **Leaving the spot:** nobody does it yet. `sensors.lane` must not be `right` while Smarty is still
+  in the spot, otherwise `PK_EXIT` ends too early.
+
+Navigation (repository is still the empty template):
+
+- **Topics:** ours are only a proposal, see above.
+- **Mapping:** `DriveMode` has no value for it.
+
+To be decided by us:
+
+- **Speeds:** the expressway, `change_lane_speed` (0.2 is slow, we recommend to try 0.5), and
+  Free Drive, which slows down to 0.1 at every intersection (`cross_straight`).
+- **Emergency stop:** Smarty does not brake for an obstacle ahead of it in the left lane.
 - **`T_HAZARD_LIGHTS`** in the YAML (1 s) is a placeholder.
 
 ## Do not copy from the old code
