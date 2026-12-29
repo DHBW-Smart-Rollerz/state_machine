@@ -13,11 +13,11 @@ from sismic.clock import SimulatedClock
 from sismic.io import import_from_yaml
 from smarty_utils.enums import OBJECTS, SIGNS, CrossingLineType
 
-from state_machine.input.environment import Environment
+from state_machine.input.environment import Environment, EnvironmentSettings
 from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 from state_machine.logic.interpreter import HarelInterpreter
 from state_machine.logic.sensors import Mode, Sensors
-from state_machine.output.driving_orders import DrivingSettings
+from state_machine.output.driving_orders import DrivingOrder, DrivingSettings
 from state_machine.output.output import PUBLISHERS, Output
 
 CHART_PATH = Path(__file__).parents[1] / "config" / "smarty.yaml"
@@ -62,6 +62,7 @@ class Simulation:
         *boxes: Box,
         settings: DrivingSettings | None = None,
         mode: Mode = "obstacle",
+        environment: EnvironmentSettings | None = None,
     ):
         self.boxes = list(boxes)
         self.signs: dict[SIGNS, float] = {}
@@ -69,13 +70,14 @@ class Simulation:
         self.pedestrians: list[Pedestrian] = []
         self.standing_since: float | None = None
         self.line: tuple[CrossingLineType, float] | None = None  # type and position
+        self.start_lines: list[float] = []  # positions, one for every crossing
         self.x = self.y = self.time = self.velocity = 0.0
         self.raw = RawData()
         self.sensors = Sensors()
         self.sensors.mode = mode
         self.publishers = {key: Mock() for key in PUBLISHERS}
         self.output = Output(self.publishers, self.sensors, settings)
-        self.environment = Environment(self.raw)
+        self.environment = Environment(self.raw, environment)
         self.clock = SimulatedClock()
         self.chart = HarelInterpreter(
             import_from_yaml(filepath=str(CHART_PATH)),
@@ -144,6 +146,10 @@ class Simulation:
                 CrossingLine(self.line[0].value, x, 200.0, x, -200.0, 1.0)
             ]
         self.raw.crossing_count += 1
+        for position in self.start_lines:
+            if 350 < position - self.x < 1200:
+                self.raw.start_line_distance = position - self.x
+                self.raw.start_line_count += 1
 
         if self.velocity:
             self.standing_since = None
@@ -842,3 +848,51 @@ def test_free_drive_crosses_without_stopping():
         assert sim.time < 60
     assert sim.states.count("FD_CROSS") == 1
     assert "FD_DRIVE" in sim.chart.configuration
+
+
+# ---------------------------------------------------------------------------
+# Parking zone and start line
+# ---------------------------------------------------------------------------
+
+
+def parking_zone(*, enabled: bool) -> Simulation:
+    """Parking zone with parked cars on both sides, and a stop line after it."""
+    sim = Simulation(environment=EnvironmentSettings(parking_enabled=enabled))
+    # 20 mm beside the markings, closer is not allowed
+    sim.boxes = [Box(1800, crossing_y=-320.0), Box(2500, crossing_y=720.0)]
+    sim.signs = {SIGNS.PARKING: 1000, SIGNS.STOP: 5700}
+    sim.line = (CrossingLineType.EGO_SOLID, 6000)
+    return sim
+
+
+def test_drives_through_the_parking_zone_while_parking_is_disabled():
+    sim = parking_zone(enabled=False)
+    while sim.x < 5000:
+        sim.tick()
+        assert sim.velocity == 0.5
+        assert sim.y == 0
+    assert "PARKING" not in sim.states
+
+
+def test_stops_at_the_line_after_searching_in_vain():
+    sim = parking_zone(enabled=True)
+    # The real order still stands still
+    orders = sim.output._orders._orders
+    orders["search_parking_spot"] = DrivingOrder("right", 0.3)
+    while "X_WAIT" not in sim.states and "X_CROSS" not in sim.states:
+        sim.tick()
+        assert sim.time < 60
+    order = ["PK_SEARCH", "LANE_FOLLOW", "X_APPROACH", "X_STOP"]
+    assert [s for s in sim.states if s in order][-4:] == order
+    assert 0 < 6000 - sim.x - FRONT <= 150
+
+
+def test_mission_ends_after_three_laps():
+    sim = Simulation()
+    sim.start_lines = [400, 8400, 16400, 24400]
+    sim.run(45)
+    assert sim.events.count("start_line_crossed") == 3
+    assert "LAP_3" in sim.chart.configuration
+    sim.run(15)
+    assert "STOPPED" in sim.chart.configuration
+    assert sim.x - REAR == pytest.approx(24400, abs=20)  # the whole car is behind it

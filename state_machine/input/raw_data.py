@@ -62,3 +62,6 @@ class RawData:
     # All lines of the intersection ahead, and the number of the messages
     crossing_lines: list[CrossingLine] = field(default_factory=list)
     crossing_count: int = 0
+    # Distance to the start line in mm, and the number of the messages
+    start_line_distance: float | None = None
+    start_line_count: int = 0

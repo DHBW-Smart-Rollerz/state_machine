@@ -22,6 +22,9 @@ TOPICS = {
     "ready_button_subscriber": "/buttons/ready",
     "mode_clear_button_subscriber": "/buttons/mode_clear",
     "stop_button_subscriber": "/buttons/stop",
+    # TODO: Placeholder, nobody detects the start line yet. We expect the distance from
+    # the origin of all coordinates in mm, and no message while the line is not visible
+    "start_line_subscriber": "/start_line/distance",
 }
 
 
@@ -65,6 +68,7 @@ class Subscribers:
             "ready_button_subscriber": (std_msgs.msg.Bool, self._ready, None),
             "mode_clear_button_subscriber": (std_msgs.msg.Bool, self._mode_clear, None),
             "stop_button_subscriber": (std_msgs.msg.Bool, self._stop, None),
+            "start_line_subscriber": (std_msgs.msg.Float32, self._start_line, None),
         }
 
     def _rc_state(self, msg: std_msgs.msg.UInt8) -> None:
@@ -100,6 +104,10 @@ class Subscribers:
             CrossingLine(int(line_type), *rest) for line_type, *rest in lines
         ]
         self._raw.crossing_count += 1
+
+    def _start_line(self, msg: std_msgs.msg.Float32) -> None:
+        self._raw.start_line_distance = msg.data
+        self._raw.start_line_count += 1
 
     def _tracking(self, msg: state_msgs.msg.State) -> None:
         # The message always contains everything that is tracked, so replace the list.

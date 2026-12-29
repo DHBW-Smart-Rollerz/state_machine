@@ -19,6 +19,7 @@ state_machine:
     ready_button_subscriber: "/buttons/ready" # placeholder
     mode_clear_button_subscriber: "/buttons/mode_clear" # placeholder
     stop_button_subscriber: "/buttons/stop" # placeholder
+    start_line_subscriber: "/start_line/distance" # placeholder
 
     # Published topics
     velocity_publisher: "/control/velocity/target"
@@ -84,6 +85,11 @@ state_machine:
       priority_distance_moving: 1500.0
       priority_clear_time: 0.5 # s
       priority_patience: 10.0 # s
+      # Parking zone and start line, distances in mm
+      # Only true once the parking orders in output/driving_orders.py drive
+      parking_enabled: false
+      start_line_distance: 1000.0
+      min_lap_length: 5000.0
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:

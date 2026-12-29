@@ -8,7 +8,7 @@ import pytest
 from sismic.io import import_from_yaml
 from smarty_utils.enums import OBJECTS, SIGNS
 
-from state_machine.input.environment import Environment
+from state_machine.input.environment import Environment, EnvironmentSettings
 from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 from state_machine.logic.sensors import Sensors
 
@@ -20,10 +20,10 @@ CHART = import_from_yaml(
 class Bench:
     """Environment with raw data that is set by hand."""
 
-    def __init__(self):
+    def __init__(self, **settings):
         self.raw = RawData()
         self.sensors = Sensors()
-        self.environment = Environment(self.raw)
+        self.environment = Environment(self.raw, EnvironmentSettings(**settings))
         self.time = 0.0
 
     def see(self, right, left):
@@ -336,3 +336,158 @@ def test_waits_at_the_intersection_if_the_tracking_is_dead(bench):
     assert not bench.sensors.obstacle_has_priority
     bench.tick("X_STOP", wait=1.0)
     assert bench.sensors.obstacle_has_priority
+
+
+def start_line(bench, distance):
+    """Send one message that the start line is this far ahead."""
+    bench.raw.start_line_distance = distance
+    bench.raw.start_line_count += 1
+
+
+def test_start_line_counts_when_the_whole_car_has_crossed_it(bench):
+    start_line(bench, 500.0)
+    # It leaves the image long before that. The rear edge is 100 mm behind the origin
+    assert bench.drive(580, "IN_MISSION") == []
+    assert bench.drive(40, "IN_MISSION") == ["start_line_crossed"]
+    assert bench.drive(4000, "IN_MISSION") == []
+
+
+def test_start_line_right_behind_the_box_is_not_lost(bench):
+    start_line(bench, 300.0)
+    # Crossed while the statechart does not count the laps yet
+    assert bench.drive(1000, "START_BOX", "LEAVING_BOX") == []
+    assert bench.tick("IN_MISSION") == ["start_line_crossed"]
+    assert bench.tick("IN_MISSION") == []
+
+
+def test_start_line_is_never_counted_twice(bench):
+    start_line(bench, 200.0)
+    assert bench.drive(400, "IN_MISSION") == ["start_line_crossed"]
+    # A wrong detection shortly after the crossing
+    start_line(bench, 100.0)
+    assert bench.drive(5000, "IN_MISSION") == []
+    start_line(bench, 200.0)
+    assert bench.drive(400, "IN_MISSION") == ["start_line_crossed"]
+
+
+def test_corrects_the_position_of_the_start_line(bench):
+    start_line(bench, 900.0)
+    bench.tick("IN_MISSION")
+    start_line(bench, 500.0)
+    assert bench.drive(620, "IN_MISSION") == ["start_line_crossed"]
+
+
+@pytest.mark.parametrize("distance", [1100.0, 0.0, -50.0, math.nan, math.inf])
+def test_ignores_impossible_and_far_start_lines(bench, distance):
+    start_line(bench, distance)
+    assert bench.drive(2000, "IN_MISSION") == []
+
+
+def test_forgets_the_start_line_before_a_new_attempt(bench):
+    start_line(bench, 300.0)
+    bench.tick("STOPPED")
+    start_line(bench, 300.0)
+    bench.tick("START_BOX", "ARMED")
+    assert bench.drive(2000, "IN_MISSION") == []
+
+
+LANE_PARK_OPEN = ("LANE_FOLLOW", "PARK_OPEN")
+
+
+@pytest.fixture
+def parking() -> Bench:
+    """Return a bench in front of a parking zone."""
+    bench = Bench(parking_enabled=True)
+    show(bench, (SIGNS.PARKING, 700.0, -300.0))
+    return bench
+
+
+def test_parking_zone_is_an_ordinary_road_while_parking_is_disabled(bench):
+    show(bench, (SIGNS.PARKING, 700.0, -300.0))
+    assert bench.tick(*LANE_PARK_OPEN) == []
+    assert bench.sensors.element is None
+
+
+def test_reports_the_parking_zone_only_if_smarty_has_not_parked_yet(parking):
+    assert parking.tick("LANE_FOLLOW", "PARK_DONE") == []
+    show(parking)
+    # The sign has left the image, but the start line opens the parking again
+    assert parking.tick(*LANE_PARK_OPEN) == ["parking_zone_detected"]
+    assert parking.sensors.element == "parking_zone"
+    assert not parking.sensors.at_element
+
+
+def test_is_at_the_parking_zone_only_in_a_spot(parking):
+    parking.tick(*LANE_PARK_OPEN)
+    parking.drive(2000, "PK_SEARCH", "PARK_OPEN")
+    assert not parking.sensors.at_element  # in the zone, but still on the road
+    for state in ("PK_ENTER", "PK_PARKED", "RC_MODE"):
+        parking.see((0.32,), (0.72,))  # beside the road
+        parking.tick(state, "PARK_DONE")
+        assert parking.sensors.element == "parking_zone"
+        assert parking.sensors.at_element
+    # The remote control has driven back to the road, there is nothing to leave
+    parking.see((0.0,), (0.4,))
+    parking.tick("RC_MODE", "PARK_DONE")
+    assert not parking.sensors.at_element
+
+
+def test_sees_no_elements_while_parking(parking):
+    for _ in range(160):
+        show(parking, (SIGNS.PARKING, 700.0, -300.0))
+        parking.tick(*LANE_PARK_OPEN)
+    assert parking.sensors.left_lane_clear
+    # Turned to the left. Now a parked car is ahead, so close that it would still be
+    # remembered when it is not visible any more. And we see the signs of another road
+    show(
+        parking,
+        (OBJECTS.VEHICLE, 300.0, 0.0),
+        (SIGNS.STOP, 450.0, -300.0),
+        (SIGNS.NO_OVERTAKING, 450.0, -300.0),
+    )
+    parking.tick("PK_ENTER", "PARK_DONE")
+    parking.tick("PK_EXIT", "PARK_DONE")
+    assert parking.sensors.element == "parking_zone"
+    assert not parking.sensors.no_passing
+    show(parking)
+    assert parking.tick("LANE_FOLLOW", "PARK_DONE") == []
+    assert parking.sensors.element is None
+    assert not parking.sensors.left_lane_clear  # has to be checked again
+
+
+def test_search_ends_when_the_next_element_follows(parking):
+    parking.tick(*LANE_PARK_OPEN)
+    show(parking)
+    assert parking.drive(3000, "PK_SEARCH", "PARK_OPEN") == []
+    show(parking, (SIGNS.STOP, 550.0, -300.0))
+    parking.tick("PK_SEARCH", "PARK_OPEN")
+    assert parking.tick("PK_SEARCH", "PARK_OPEN") == ["parking_zone_exited"]
+    assert parking.tick(*LANE_PARK_OPEN) == ["intersection_detected"]
+
+
+def test_forgets_the_parking_zone_of_the_last_lap(parking):
+    parking.tick("LANE_FOLLOW", "PARK_DONE")
+    show(parking)
+    parking.drive(6000, "LANE_FOLLOW", "PARK_DONE")
+    start_line(parking, 100.0)
+    parking.drive(300, "IN_MISSION", "LANE_FOLLOW", "PARK_DONE")
+    assert parking.tick(*LANE_PARK_OPEN) == []
+
+
+def test_parking_zone_right_behind_the_start_line_is_not_forgotten(parking):
+    # The sign is already visible before Smarty crosses the line
+    start_line(parking, 100.0)
+    parking.tick("LANE_FOLLOW", "PARK_DONE")
+    show(parking)
+    events = parking.drive(300, "IN_MISSION", "LANE_FOLLOW", "PARK_DONE")
+    assert events == ["start_line_crossed"]
+    assert parking.tick(*LANE_PARK_OPEN) == ["parking_zone_detected"]
+
+
+def test_knows_that_it_is_in_a_spot_even_if_the_zone_has_just_ended(parking):
+    show(parking)
+    parking.see((0.32,), (0.72,))
+    parking.tick("PK_ENTER", "PARK_DONE")
+    parking.tick("RC_MODE", "PARK_DONE")
+    assert parking.sensors.element == "parking_zone"
+    assert parking.sensors.at_element

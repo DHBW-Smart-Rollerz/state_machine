@@ -77,6 +77,14 @@ def test_crossing_lines():
     assert raw.crossing_count == 2
 
 
+def test_start_line():
+    raw = RawData()
+    receive(raw, "start_line_subscriber", Float32(data=750.0))
+    # The same value again is still a new measurement
+    receive(raw, "start_line_subscriber", Float32(data=750.0))
+    assert raw == RawData(start_line_distance=750.0, start_line_count=2)
+
+
 def test_tracked_objects_are_replaced():
     raw = RawData()
     obj = TrackedObjectMsg(

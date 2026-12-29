@@ -35,6 +35,8 @@ NO_OVERTAKING_NEAR = {
 # pulls out, or the remote control drives anywhere
 OBSTACLE_OUT_OF_SIGHT = {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS", "BA_PASS", "RC_MODE"}
 ELEMENT_STATES = {"INTERSECTION", "BARRED_AREA", "CROSSWALK"}
+# States in which Smarty leaves the lane to park, or is not back in it yet
+PARKING_MANOEUVRE = {"PK_ENTER", "PK_PARKED", "PK_EXIT"}
 # States in which Smarty is in the left lane and waits for the event to return, and the
 # name of that event
 RETURN_EVENTS = {
@@ -168,6 +170,17 @@ class EnvironmentSettings:
     priority_clear_time: float = 0.5
     # An obstacle that stands for this many seconds seems to wait for us
     priority_patience: float = 10.0
+
+    # --- Parking zone and start line, all distances in mm ---
+    # If False, Smarty drives through the parking zone like on any other road
+    # TODO: Set it to True as soon as the parking works. Until then the parking orders
+    # in output/driving_orders.py stand still, Smarty would never leave the zone again
+    parking_enabled: bool = False
+    # A start line further away than this is ignored
+    start_line_distance: float = 1000.0
+    # Shorter than any lap. After crossing the line Smarty has to drive this far before
+    # it counts again. Counting it twice would end the mission a lap too early
+    min_lap_length: float = 5000.0
 
 
 class Watchdog:
@@ -313,6 +326,55 @@ class MotionFilter:
         return 0.0 if is_fast else time - since
 
 
+class StartLine:
+    """Remembers where the start line is, it leaves the image before we cross it."""
+
+    def __init__(self, max_distance: float, min_lap_length: float):
+        """Start without a line.
+
+        Args:
+            max_distance: A line further away than this is ignored, in mm.
+            min_lap_length: Distance from one crossing to the next, at least, in mm.
+        """
+        self._max_distance = max_distance
+        self._min_lap_length = min_lap_length
+        self._count = 0
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget everything, a new attempt starts."""
+        # Reading of the distance counter at the line, None if it was not seen
+        self.position: float | None = None
+        # The same for the line that was crossed last
+        self._last_position = -math.inf
+        # The line was crossed, but that was not reported yet
+        self.crossed = False
+
+    def update(self, distance: float | None, count: int, driven: float) -> None:
+        """Store where the line is, if there is a new message.
+
+        Args:
+            distance: Distance in the last message in mm, None if there was none yet.
+            count: Number of messages that have arrived so far.
+            driven: Reading of the distance counter in mm.
+        """
+        if count == self._count:
+            return
+        self._count = count
+        if distance is None or not 0 < distance < self._max_distance:
+            return
+        position = driven + distance
+        if position - self._last_position >= self._min_lap_length:
+            self.position = position
+
+    def cross(self) -> None:
+        """Remember that Smarty has crossed the line."""
+        if self.position is not None:
+            self._last_position = self.position
+        self.position = None
+        self.crossed = True
+
+
 @dataclass(slots=True)
 class Obstacle:
     """The next obstacle in the right lane, remembered until Smarty has passed it."""
@@ -427,6 +489,12 @@ class Environment:
         self._last_line: CrossingLine | None = None
         # When an obstacle with priority was last seen
         self._priority_at = -math.inf
+        # Reading of the distance counter where the parking zone begins, None if there
+        # is none. The rules do not say how long it is
+        self._parking_zone: float | None = None
+        # Smarty has started to park and is not back in LANE_FOLLOW yet
+        self._parking = False
+        self._start_line = StartLine(s.start_line_distance, s.min_lap_length)
 
         self._speed_limit = Zone(
             SIGNS.SPEED_LIMIT_30, SIGNS.SPEED_LIMIT_30_LIFTED, s.speed_limit_distance
@@ -455,18 +523,19 @@ class Environment:
         """
         self._count_distance(time)
         self._update_lanes(sensors, time)
-        events = self._update_zones(sensors, active)
         fresh = self._tracking_watchdog.is_fresh(self._raw.tracking_count, time)
         # Without objects or paths we cannot know whether a lane is clear
         can_see = fresh and None not in (sensors.right_path, sensors.left_path)
         objects = self._raw.tracked_objects if fresh else []
+        events = self._update_start_line(active)
+        self._update_parking_zone(objects, active)
+        events += self._update_zones(sensors, active)
         self._update_element(objects, active, time)
         self._update_obstacles(sensors, objects, active, time)
         self._update_clearance(sensors, objects, time, can_see=can_see)
         self._update_pedestrians(sensors, objects, time, can_see=can_see)
         self._update_priority(sensors, objects if fresh else None, time)
         events += self._report_next(sensors, active)
-        # TODO: The parking zone and the start line follow in the next steps
         return events
 
     def _count_distance(self, time: float) -> None:
@@ -485,7 +554,8 @@ class Environment:
         for zone in (self._speed_limit, self._expressway, self._no_passing):
             if "ARMED" in active:
                 zone.reset()
-            else:
+            elif not self._parking:
+                # In a parking spot we may look at the signs of another road
                 zone.update(self._raw.tracked_objects, self._driven)
         sensors.no_passing = self._no_passing.active
         sensors.on_expressway = self._expressway.active
@@ -548,6 +618,9 @@ class Environment:
             dynamic = obstacle.dynamic
             sensors.element = "dynamic_obstacle" if dynamic else "static_obstacle"
             start = obstacle.position
+        elif self._settings.parking_enabled and self._parking_zone is not None:
+            sensors.element = "parking_zone"
+            start = self._parking_zone
         if start is not None:
             distance = start - self._driven - self._settings.front_offset
             sensors.distance = max(0.0, distance)
@@ -555,12 +628,22 @@ class Environment:
             sensors.obstacle_ahead = (
                 sensors.element == "dynamic_obstacle" and distance > 0
             )
+        if sensors.element == "parking_zone":
+            # Here it means that Smarty is in a parking spot, not only in the zone. The
+            # remote control may have brought it back to the right lane already
+            sensors.at_element = self._parking and sensors.lane != "right"
 
         # All events depend on the active state instead of being sent once. So none can
         # get lost, and Smarty never gets stuck in a state
         events: list[Event] = []
         if "LANE_FOLLOW" in active and (element or (obstacle and distance > 0)):
             events.append((f"{sensors.element}_detected", {}))
+        if sensors.element == "parking_zone" and active >= {"LANE_FOLLOW", "PARK_OPEN"}:
+            events.append(("parking_zone_detected", {}))
+        if "PK_SEARCH" in active and self._parking_zone is None:
+            # The parking team should report this. But if they do not, Smarty would
+            # drive on in PK_SEARCH and ignore the next stop line
+            events.append(("parking_zone_exited", {}))
         if self._can_return():
             events += [(RETURN_EVENTS[s], {}) for s in active & RETURN_EVENTS.keys()]
         if "CW_APPROACH" in active and (
@@ -602,6 +685,8 @@ class Environment:
     ) -> tuple[TrackElement | None, Obstacle | None]:
         """Return the element or the obstacle, whatever matters now."""
         element, obstacle = self._element, self._obstacle
+        if self._parking:
+            return None, None
         if element is None or element.done:
             return None, obstacle
         if obstacle is None or active & ELEMENT_STATES:
@@ -676,6 +761,68 @@ class Environment:
         )
 
     # ---------------------------------------------------------------------------
+    # Start line and parking zone
+    # ---------------------------------------------------------------------------
+
+    def _update_start_line(self, active: set[str]) -> list[Event]:
+        """Report when Smarty has crossed the start line."""
+        line, raw = self._start_line, self._raw
+        line.update(raw.start_line_distance, raw.start_line_count, self._driven)
+        if "ARMED" in active:
+            line.reset()
+        # Measured at the rear edge, so that the lap is complete when Smarty stops
+        # after the last one
+        rear = self._driven - self._settings.rear_offset
+        if line.position is not None and rear >= line.position:
+            line.cross()
+            if self._parking_zone is not None and self._parking_zone <= self._driven:
+                self._parking_zone = None  # still the one of the last lap
+        # The line is right behind the start box. We may cross it before the statechart
+        # counts the laps, so keep the event until then
+        if line.crossed and "IN_MISSION" in active:
+            line.crossed = False
+            return [("start_line_crossed", {})]
+        return []
+
+    def _update_parking_zone(
+        self, objects: list[TrackedObject], active: set[str]
+    ) -> None:
+        """Remember where the parking zone begins, and whether Smarty is parking."""
+        s = self._settings
+        if "START_BOX" in active or (self._parking and "LANE_FOLLOW" in active):
+            # Smarty parks only once per zone, so forget it afterwards
+            self._parking = False
+            self._parking_zone = None
+        if active & PARKING_MANOEUVRE:
+            self._parking = True
+            if self._parking_zone is None:
+                # Ended in the same moment in which the parking spot was found
+                self._parking_zone = self._driven
+        if self._parking or "START_BOX" in active:
+            return
+
+        for obj in objects:
+            if obj.class_id == SIGNS.PARKING.value and _is_ahead(
+                obj, s.element_distance
+            ):
+                # Not exact, but it only matters what comes before and what after it
+                self._parking_zone = self._driven + obj.x + s.sign_to_element
+        # There is no sign at the end. But nothing else is allowed in a parking zone, so
+        # it is over as soon as something else follows
+        following = [
+            start
+            for start in (
+                self._element and self._element.start,
+                self._obstacle and self._obstacle.position,
+            )
+            if start is not None
+        ]
+        if self._parking_zone is not None and any(
+            start > self._parking_zone for start in following
+        ):
+            self._parking_zone = None
+
+    # ---------------------------------------------------------------------------
     # Intersection, barred area and crosswalk
     # ---------------------------------------------------------------------------
 
@@ -699,7 +846,7 @@ class Environment:
             end = element.start + element.tolerance + element.length
             if self._driven >= end + self._settings.rear_offset:
                 self._element = None
-        if active & {"X_CROSS", "FD_CROSS"}:
+        if self._parking or active & {"X_CROSS", "FD_CROSS"}:
             # Whatever we see now belongs to the other roads
             return
 
@@ -920,6 +1067,12 @@ class Environment:
         if "ARMED" in active:
             self._obstacle = None
             self._left_blocked_at = None
+        if self._parking:
+            # Smarty is turned, so parked cars may seem to be in our lane. And after
+            # that everything has to be checked again
+            self._obstacle = None
+            self._left_blocked_at = time
+            objects = []
         vehicles = [obj for obj in objects if obj.class_id == OBJECTS.VEHICLE.value]
         self._motion.update(vehicles, self._own_speed(), time)
         lanes = [(obj, self._lane_of(obj, sensors)) for obj in vehicles]
