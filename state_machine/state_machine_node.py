@@ -179,7 +179,10 @@ def main(args: list[str] | None = None) -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        # Also reached if an exception ends the node
+        # Also reached if an exception ends the node. Ctrl+C arrives twice, because ros2
+        # launch passes it on as well. The second one must not interrupt the braking
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if ok():
             node.stop()
         node.destroy_node()
