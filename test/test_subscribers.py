@@ -3,9 +3,9 @@
 import pytest
 from state_msgs.msg import Float32ArrayStamped, State
 from state_msgs.msg import TrackedObject as TrackedObjectMsg
-from std_msgs.msg import Bool, Float32, UInt8
+from std_msgs.msg import Bool, Float32, Float32MultiArray, UInt8
 
-from state_machine.input.raw_data import RawData, TrackedObject
+from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 from state_machine.input.subscribers import TOPICS, Subscribers
 
 
@@ -46,6 +46,35 @@ def test_paths():
     assert raw.right_path == (0.5, 0.0)
     assert raw.left_path == (0.5, 0.25)
     assert raw.path_count == 2
+
+
+def test_crossing_lines():
+    raw = RawData()
+    lines = [
+        1.0,
+        500.0,
+        200.0,
+        510.0,
+        -200.0,
+        1.0,
+        5.0,
+        700.0,
+        -300.0,
+        900.0,
+        -300.0,
+        0.5,
+    ]
+    # One value is missing in the last line
+    msg = Float32MultiArray(data=[*lines, 0.0, 1.0, 1.0, 1.0, 1.0])
+    receive(raw, "crossing_subscriber", msg)
+    assert raw.crossing_lines == [
+        CrossingLine(1, 500.0, 200.0, 510.0, -200.0, 1.0),
+        CrossingLine(5, 700.0, -300.0, 900.0, -300.0, 0.5),
+    ]
+    # Sent all the time while the crossing detection is not active
+    receive(raw, "crossing_subscriber", Float32MultiArray())
+    assert raw.crossing_lines == []
+    assert raw.crossing_count == 2
 
 
 def test_tracked_objects_are_replaced():

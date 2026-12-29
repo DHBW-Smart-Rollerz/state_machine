@@ -15,6 +15,7 @@ state_machine:
     tracking_subscriber: "/tracking/state"
     right_path_subscriber: "/path_planning/target/right"
     left_path_subscriber: "/path_planning/target/left"
+    crossing_subscriber: "/crossing_detection/result"
     ready_button_subscriber: "/buttons/ready" # placeholder
     mode_clear_button_subscriber: "/buttons/mode_clear" # placeholder
     stop_button_subscriber: "/buttons/stop" # placeholder
@@ -67,9 +68,22 @@ state_machine:
       barred_check_distance: 800.0
       crosswalk_length: 400.0
       rear_offset: 100.0 # placeholder
-      crosswalk_decision_distance: 200.0
+      decision_distance: 200.0
       pedestrian_clear_time: 0.5 # s
       pedestrian_patience: 8.0 # s
+      # Intersection, distances in mm
+      intersection_distance: 600.0
+      turn_sign_distance: 500.0
+      turn_sign_to_line: 150.0
+      turn_sign_tolerance: 100.0
+      line_timeout: 0.5 # s
+      line_distance: 800.0
+      line_confidence: 0.5
+      crossing_length: 1000.0
+      priority_distance: 750.0
+      priority_distance_moving: 1500.0
+      priority_clear_time: 0.5 # s
+      priority_patience: 10.0 # s
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:

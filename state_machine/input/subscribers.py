@@ -6,7 +6,7 @@ from typing import Any
 import state_msgs.msg
 import std_msgs.msg
 
-from state_machine.input.raw_data import RawData, TrackedObject
+from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 
 # Handed over to SmartyNode together with Subscribers.topics(). The keys are the names
 # of the parameters, so every topic can be changed in config/ros_params.yaml
@@ -17,6 +17,7 @@ TOPICS = {
     "tracking_subscriber": "/tracking/state",
     "right_path_subscriber": "/path_planning/target/right",
     "left_path_subscriber": "/path_planning/target/left",
+    "crossing_subscriber": "/crossing_detection/result",
     # TODO: Placeholders, nobody publishes the buttons yet
     "ready_button_subscriber": "/buttons/ready",
     "mode_clear_button_subscriber": "/buttons/mode_clear",
@@ -56,6 +57,11 @@ class Subscribers:
                 self._left_path,
                 None,
             ),
+            "crossing_subscriber": (
+                std_msgs.msg.Float32MultiArray,
+                self._crossing,
+                None,
+            ),
             "ready_button_subscriber": (std_msgs.msg.Bool, self._ready, None),
             "mode_clear_button_subscriber": (std_msgs.msg.Bool, self._mode_clear, None),
             "stop_button_subscriber": (std_msgs.msg.Bool, self._stop, None),
@@ -86,6 +92,14 @@ class Subscribers:
     def _left_path(self, msg: state_msgs.msg.Float32ArrayStamped) -> None:
         self._raw.left_path = tuple(msg.data)
         self._raw.path_count += 1
+
+    def _crossing(self, msg: std_msgs.msg.Float32MultiArray) -> None:
+        # Six values per line. An incomplete line at the end is left out
+        lines = zip(*[iter(msg.data)] * 6, strict=False)
+        self._raw.crossing_lines = [
+            CrossingLine(int(line_type), *rest) for line_type, *rest in lines
+        ]
+        self._raw.crossing_count += 1
 
     def _tracking(self, msg: state_msgs.msg.State) -> None:
         # The message always contains everything that is tracked, so replace the list.

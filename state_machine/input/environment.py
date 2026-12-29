@@ -6,9 +6,9 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
-from smarty_utils.enums import OBJECTS, SIGNS
+from smarty_utils.enums import OBJECTS, SIGNS, CrossingLineType
 
-from state_machine.input.raw_data import Event, RawData, TrackedObject
+from state_machine.input.raw_data import CrossingLine, Event, RawData, TrackedObject
 from state_machine.logic.sensors import Element, Lane, Sensors
 
 # None of these elements exists on an expressway. If we see one of their signs, we must
@@ -24,6 +24,9 @@ NOT_ON_EXPRESSWAY = (
 NO_OVERTAKING_NEAR = {
     SIGNS.STOP.value,
     SIGNS.GIVE_WAY.value,
+    SIGNS.PRIORITY.value,
+    SIGNS.TURN_LEFT.value,
+    SIGNS.TURN_RIGHT.value,
     SIGNS.CROSSWALK.value,
     SIGNS.PRIORITY_ONCOMING_TRAFFIC.value,
     SIGNS.NO_OVERTAKING.value,
@@ -31,6 +34,7 @@ NO_OVERTAKING_NEAR = {
 # States in which the obstacle may leave the image, although it is still there: Smarty
 # pulls out, or the remote control drives anywhere
 OBSTACLE_OUT_OF_SIGHT = {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS", "BA_PASS", "RC_MODE"}
+ELEMENT_STATES = {"INTERSECTION", "BARRED_AREA", "CROSSWALK"}
 # States in which Smarty is in the left lane and waits for the event to return, and the
 # name of that event
 RETURN_EVENTS = {
@@ -41,6 +45,22 @@ RETURN_EVENTS = {
 
 # Where a pedestrian is, seen from Smarty
 Side = Literal["right", "road", "left"]
+IntersectionType = Literal["stop_line", "give_way_line", "no_line"]
+
+INTERSECTION_SIGNS: dict[int, IntersectionType] = {
+    SIGNS.STOP.value: "stop_line",
+    SIGNS.GIVE_WAY.value: "give_way_line",
+    SIGNS.PRIORITY.value: "no_line",
+}
+# Only the lines in front of Smarty, the others belong to the other roads
+INTERSECTION_LINES: dict[int, IntersectionType] = {
+    CrossingLineType.EGO_SOLID.value: "stop_line",
+    CrossingLineType.EGO_DOTTED.value: "give_way_line",
+}
+TURN_SIGNS: dict[int, Lane] = {
+    SIGNS.TURN_LEFT.value: "left",
+    SIGNS.TURN_RIGHT.value: "right",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,14 +137,37 @@ class EnvironmentSettings:
     # From the origin to the rear edge of Smarty
     # TODO: Placeholder, measure it together with front_offset
     rear_offset: float = 100.0
-    # If no pedestrian was seen until the front edge is this close to the crosswalk, we
-    # do not stop. The later we decide, the longer we can look
-    crosswalk_decision_distance: float = 200.0
+    # Decide this far before a crosswalk or an intersection, seen from the front edge.
+    # The later we decide whether to stop, the longer we can look for pedestrians and
+    # signs. Has to be more than line_gap in output/driving_orders.py
+    decision_distance: float = 200.0
     # Seconds that the road has to be empty after all pedestrians have crossed it
     pedestrian_clear_time: float = 0.5
     # If we do not know whether they have crossed, wait until Smarty has been standing
     # and the road has been empty for this many seconds
     pedestrian_patience: float = 8.0
+
+    # --- Intersection, all distances in mm ---
+    # Signs and lines further away than this are ignored
+    intersection_distance: float = 600.0
+    turn_sign_distance: float = 500.0
+    line_distance: float = 800.0
+    # The sign for a mandatory turn stands 150 to 250 mm before the line
+    turn_sign_to_line: float = 150.0
+    turn_sign_tolerance: float = 100.0
+    # Lines older than this in seconds, or less certain than this, are ignored
+    line_timeout: float = 0.5
+    line_confidence: float = 0.5
+    # From the line until Smarty is on the next road
+    crossing_length: float = 1000.0
+    # Obstacles this close to the centre of the intersection may have priority. Moving
+    # ones already from further away, because we cross slowly
+    priority_distance: float = 750.0
+    priority_distance_moving: float = 1500.0
+    # The intersection has to be clear for this many seconds
+    priority_clear_time: float = 0.5
+    # An obstacle that stands for this many seconds seems to wait for us
+    priority_patience: float = 10.0
 
 
 class Watchdog:
@@ -262,8 +305,12 @@ class MotionFilter:
 
     def is_standing(self, obj: TrackedObject, time: float) -> bool:
         """Check whether it is certain that the object stands still."""
+        return self.standing_time(obj, time) >= self._duration
+
+    def standing_time(self, obj: TrackedObject, time: float) -> float:
+        """Return for how many seconds the object has not moved along the track."""
         is_fast, since = self._objects[obj.tracked_id]
-        return not is_fast and time - since >= self._duration
+        return 0.0 if is_fast else time - since
 
 
 @dataclass(slots=True)
@@ -276,18 +323,44 @@ class Obstacle:
     dynamic: bool
 
 
+@dataclass(frozen=True, slots=True)
+class Hint:
+    """A sign or line that tells where an element begins."""
+
+    name: Element
+    distance: float  # mm from the origin to the earliest place where it can begin
+    tolerance: float  # mm, it may begin this much later
+    length: float  # mm
+    reliable: bool = True  # False if it is probably only guessed by the tracking
+
+
 @dataclass(slots=True)
-class SignedElement:
-    """An element behind its sign, remembered until Smarty has passed it."""
+class TrackElement:
+    """The next element of the track, remembered until Smarty has passed it."""
 
     name: Element
     start: float  # reading of the distance counter where it begins at the earliest
-    length: float  # until Smarty has certainly passed it, in mm
+    tolerance: float  # mm, it may begin this much later
+    length: float  # mm
     # The statechart has entered the state of the element
     entered: bool = False
     # The statechart is finished with it, although we have not passed it yet. This
     # happens at the crosswalk: LANE_FOLLOW is what drives over it after stopping
     done: bool = False
+    # Only for intersections: what the sign and the line say, None if not seen
+    sign: IntersectionType | None = None
+    line: IntersectionType | None = None
+    # Mandatory direction, None for straight ahead
+    direction: Lane | None = None
+    direction_reported: bool = False
+
+    def intersection_type(self) -> IntersectionType:
+        """Return the type of the intersection.
+
+        The sign is easier to recognize than the pattern of the line. Without a sign it
+        is priority to the right, according to the rules with a give-way line.
+        """
+        return self.sign or self.line or "give_way_line"
 
 
 @dataclass(slots=True)
@@ -347,8 +420,13 @@ class Environment:
         self._left_blocked_at: float | None = None
         # How far ahead the left lane is free, in mm from the origin
         self._left_free = math.inf
-        self._element: SignedElement | None = None
+        self._element: TrackElement | None = None
         self._pedestrians = PedestrianWatch()
+        self._line_watchdog = Watchdog(s.line_timeout)
+        # Line that was used last, see _find_line
+        self._last_line: CrossingLine | None = None
+        # When an obstacle with priority was last seen
+        self._priority_at = -math.inf
 
         self._speed_limit = Zone(
             SIGNS.SPEED_LIMIT_30, SIGNS.SPEED_LIMIT_30_LIFTED, s.speed_limit_distance
@@ -382,12 +460,13 @@ class Environment:
         # Without objects or paths we cannot know whether a lane is clear
         can_see = fresh and None not in (sensors.right_path, sensors.left_path)
         objects = self._raw.tracked_objects if fresh else []
-        self._update_element(objects, active)
+        self._update_element(objects, active, time)
         self._update_obstacles(sensors, objects, active, time)
         self._update_clearance(sensors, objects, time, can_see=can_see)
         self._update_pedestrians(sensors, objects, time, can_see=can_see)
+        self._update_priority(sensors, objects if fresh else None, time)
         events += self._report_next(sensors, active)
-        # TODO: Intersections and the parking zone follow in the next steps
+        # TODO: The parking zone and the start line follow in the next steps
         return events
 
     def _count_distance(self, time: float) -> None:
@@ -487,21 +566,45 @@ class Environment:
         if "CW_APPROACH" in active and (
             sensors.pedestrian_detected
             or sensors.element != "crosswalk"
-            or (sensors.distance or 0.0) <= self._settings.crosswalk_decision_distance
+            or distance <= self._settings.decision_distance
         ):
             events.append(("waiting_areas_checked", {}))
         if "CW_PASS" in active and self._element is None:
             events.append(("crosswalk_passed", {}))
+        return events + self._report_intersection(active, distance)
+
+    def _report_intersection(self, active: set[str], distance: float) -> list[Event]:
+        """Send the events of an intersection."""
+        element = self._element
+        if element is None or element.name != "intersection":
+            # We have left it. X_APPROACH only gets here if the remote control has
+            # driven over it, then there is nothing left to stop for
+            if active & {"X_CROSS", "FD_CROSS"}:
+                return [("intersection_exited", {})]
+            if "X_APPROACH" in active:
+                return [("intersection_type_detected", {"type": "no_line"})]
+            return []
+        if "FD_DRIVE" in active:
+            return [("intersection_detected", {})]
+        events: list[Event] = []
+        if "X_APPROACH" in active:
+            # The turn sign first, because the type ends the approach
+            if element.direction is not None and not element.direction_reported:
+                element.direction_reported = True
+                events.append(("turn_sign_detected", {"direction": element.direction}))
+            if distance <= self._settings.decision_distance:
+                kind = element.intersection_type()
+                events.append(("intersection_type_detected", {"type": kind}))
         return events
 
     def _select_next(
         self, active: set[str]
-    ) -> tuple[SignedElement | None, Obstacle | None]:
+    ) -> tuple[TrackElement | None, Obstacle | None]:
         """Return the element or the obstacle, whatever matters now."""
         element, obstacle = self._element, self._obstacle
         if element is None or element.done:
             return None, obstacle
-        if obstacle is None or active & {"BARRED_AREA", "CROSSWALK"}:
+        if obstacle is None or active & ELEMENT_STATES:
             return element, None
         # Finish the manoeuvre first, the obstacle is beside us
         passing = active & {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS"}
@@ -573,47 +676,191 @@ class Environment:
         )
 
     # ---------------------------------------------------------------------------
-    # Barred area and crosswalk
+    # Intersection, barred area and crosswalk
     # ---------------------------------------------------------------------------
 
-    def _update_element(self, objects: list[TrackedObject], active: set[str]) -> None:
-        """Look for the signs of the elements and remember where the next one is."""
-        s = self._settings
-        if "ARMED" in active:
+    def _update_element(
+        self, objects: list[TrackedObject], active: set[str], time: float
+    ) -> None:
+        """Remember where the next element is, from its signs and lines."""
+        if "START_BOX" in active:
+            # There may be a solid line at the exit of the box, it means nothing
             self._element = None
             return
         element = self._element
         if element is not None:
             if "LANE_FOLLOW" in active and element.entered:
                 element.done = True
-            if active & {"BARRED_AREA", "CROSSWALK"}:
+            if active & ELEMENT_STATES:
                 element.entered = True
             if "RC_MODE" in active:
                 # Interrupted, the statechart starts it again afterwards
-                element.entered = False
-            if self._driven >= element.start + element.length:
+                element.entered = element.direction_reported = False
+            end = element.start + element.tolerance + element.length
+            if self._driven >= end + self._settings.rear_offset:
                 self._element = None
+        if active & {"X_CROSS", "FD_CROSS"}:
+            # Whatever we see now belongs to the other roads
+            return
 
-        rest = s.sign_tolerance + s.rear_offset
-        lengths: dict[int, tuple[Element, float]] = {
-            SIGNS.PRIORITY_ONCOMING_TRAFFIC.value: (
-                "barred_area",
-                s.barred_area_length + rest,
-            ),
-            SIGNS.CROSSWALK.value: ("crosswalk", s.crosswalk_length + rest),
-        }
         for obj in objects:
-            if obj.class_id not in lengths or not _is_ahead(obj, s.element_distance):
-                continue
-            name, length = lengths[obj.class_id]
-            start = self._driven + obj.x + s.sign_to_element
-            if self._element is None:
-                self._element = SignedElement(name, start, length)
-                self._pedestrians = PedestrianWatch()
-            elif self._element.name == name and obj.x > s.blind_distance:
-                # Only correct it while the sign is really visible. Afterwards the
-                # tracking guesses for a while, wrongly if Smarty slows down
-                self._element.start = start
+            hint = self._read_sign(obj)
+            if hint is not None and self._use_hint(hint):
+                self._read_intersection_sign(obj)
+        line = self._find_line(time)
+        if line is not None:
+            length = self._settings.crossing_length
+            hint = Hint("intersection", _distance_to(line), 0.0, length)
+            if self._use_hint(hint) and self._element is not None:
+                self._element.line = INTERSECTION_LINES[line.line_type]
+
+    def _read_sign(self, obj: TrackedObject) -> Hint | None:
+        """Return what a sign says about the next element, None if nothing."""
+        s = self._settings
+        gap, tolerance = s.sign_to_element, s.sign_tolerance
+        name: Element
+        if obj.class_id == SIGNS.PRIORITY_ONCOMING_TRAFFIC.value:
+            name, length, limit = (
+                "barred_area",
+                s.barred_area_length,
+                s.element_distance,
+            )
+        elif obj.class_id == SIGNS.CROSSWALK.value:
+            name, length, limit = "crosswalk", s.crosswalk_length, s.element_distance
+        elif obj.class_id in INTERSECTION_SIGNS:
+            name, length = "intersection", s.crossing_length
+            limit = s.intersection_distance
+        elif obj.class_id in TURN_SIGNS:
+            name, length = "intersection", s.crossing_length
+            limit = s.turn_sign_distance
+            gap, tolerance = s.turn_sign_to_line, s.turn_sign_tolerance
+        else:
+            return None
+        if not _is_ahead(obj, limit):
+            return None
+        # When the sign has left the image, the tracking guesses its position for a
+        # while, wrongly if Smarty slows down
+        reliable = obj.x > s.blind_distance
+        return Hint(name, obj.x + gap, tolerance, length, reliable)
+
+    def _use_hint(self, hint: Hint) -> bool:
+        """Create or correct the remembered element.
+
+        Args:
+            hint: What a sign or a line says.
+
+        Returns:
+            Whether the hint belongs to the remembered element.
+        """
+        start = self._driven + hint.distance
+        element = self._element
+        if element is None:
+            self._element = TrackElement(hint.name, start, hint.tolerance, hint.length)
+            self._pedestrians = PedestrianWatch()
+            return True
+        if element.name != hint.name:
+            return False
+        # A line is more exact than a turn sign, and that one than the other signs
+        better = hint.tolerance < element.tolerance
+        if better or (hint.tolerance == element.tolerance and hint.reliable):
+            element.start = start
+            element.tolerance = hint.tolerance
+        return True
+
+    def _read_intersection_sign(self, obj: TrackedObject) -> None:
+        """Remember the type and the direction, the signs leave the image early."""
+        if self._element is None:
+            return
+        if obj.class_id in INTERSECTION_SIGNS:
+            self._element.sign = INTERSECTION_SIGNS[obj.class_id]
+        elif obj.class_id in TURN_SIGNS:
+            self._element.direction = TURN_SIGNS[obj.class_id]
+
+    def _find_line(self, time: float) -> CrossingLine | None:
+        """Return the line in front of Smarty, None if there is no new one."""
+        s = self._settings
+        if not self._line_watchdog.is_fresh(self._raw.crossing_count, time):
+            return None
+        lines = [
+            line
+            for line in self._raw.crossing_lines
+            if line.line_type in INTERSECTION_LINES
+            and line.confidence >= s.line_confidence
+            and 0 < _distance_to(line) < s.line_distance
+        ]
+        line = min(lines, key=_distance_to, default=None)
+        # If the crossing detection loses the line, it repeats the last position for a
+        # while, although Smarty drives on. We would stop too late, so ignore it
+        if line == self._last_line:
+            return None
+        self._last_line = line
+        return line
+
+    def _update_priority(
+        self, sensors: Sensors, objects: list[TrackedObject] | None, time: float
+    ) -> None:
+        """Find out whether to let somebody pass at the intersection.
+
+        Args:
+            sensors: The fields to set.
+            objects: Everything that is visible, None if the tracking does not work.
+            time: Current time in seconds.
+        """
+        element = self._element
+        if element is None or element.name != "intersection":
+            self._priority_at = -math.inf
+            sensors.obstacle_has_priority = False
+            return
+        if objects is None or any(
+            self._has_priority(
+                obj,
+                element,
+                min(self._motion.standing_time(obj, time), sensors.standstill_time),
+            )
+            for obj in objects
+            if obj.class_id == OBJECTS.VEHICLE.value
+        ):
+            self._priority_at = time
+        sensors.obstacle_has_priority = (
+            time - self._priority_at < self._settings.priority_clear_time
+        )
+
+    def _has_priority(
+        self, obj: TrackedObject, element: TrackElement, waiting: float
+    ) -> bool:
+        """Check whether we have to let an obstacle pass.
+
+        Only right while Smarty stands at the line, because the sideways speed of all
+        objects is wrong while Smarty turns.
+
+        Args:
+            obj: The obstacle.
+            element: The intersection.
+            waiting: For how many seconds both have been standing.
+        """
+        s = self._settings
+        # Seen from the centre of the intersection, which is between both lanes
+        half = element.length / 2
+        x = obj.x - (element.start - self._driven) - half
+        y = obj.y - s.lane_width / 2
+        if max(abs(x), abs(y)) < half:
+            return True  # in the middle of the intersection
+
+        velocity_x = obj.velocity_x + self._own_speed()
+        if math.hypot(velocity_x, obj.velocity_y) > s.moving_speed:
+            comes_closer = x * velocity_x + y * obj.velocity_y < 0
+            matters = comes_closer and math.hypot(x, y) < s.priority_distance_moving
+        else:
+            # Without a sign it is priority to the right: from the left they wait for us
+            waits_for_us = waiting >= s.priority_patience or (
+                element.sign is None and y > half
+            )
+            matters = math.hypot(x, y) < s.priority_distance and not waits_for_us
+        if abs(x) > abs(y):
+            # On our own road. Oncoming traffic only matters if we turn left, and what
+            # drives ahead of us never does
+            matters = matters and x > 0 and y > 0 and element.direction == "left"
+        return matters
 
     def _update_pedestrians(
         self,
@@ -778,6 +1025,15 @@ class Environment:
             obstacle.dynamic = True
         if obstacle.dynamic:
             obstacle.speed = max(0.0, visible.velocity_x + self._own_speed())
+
+
+def _distance_to(line: CrossingLine) -> float:
+    """Return how far ahead a line is in mm, measured at the middle of Smarty."""
+    if line.y1 == line.y2:
+        return min(line.x1, line.x2)
+    # Where the line crosses y = 0, or its closer end if it does not reach that far
+    share = max(0.0, min(1.0, line.y1 / (line.y1 - line.y2)))
+    return line.x1 + share * (line.x2 - line.x1)
 
 
 def _is_ahead(obj: TrackedObject, distance: float) -> bool:

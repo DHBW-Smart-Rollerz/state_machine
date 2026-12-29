@@ -9,7 +9,7 @@ from sismic.io import import_from_yaml
 from smarty_utils.enums import OBJECTS, SIGNS
 
 from state_machine.input.environment import Environment
-from state_machine.input.raw_data import RawData, TrackedObject
+from state_machine.input.raw_data import CrossingLine, RawData, TrackedObject
 from state_machine.logic.sensors import Sensors
 
 CHART = import_from_yaml(
@@ -301,3 +301,38 @@ def test_checks_the_crosswalk_again_after_remote_control(bench):
     # The way back may lead through RETURN_RIGHT first instead of CROSSWALK
     bench.tick("RETURN_RIGHT")
     assert bench.tick() == ["crosswalk_detected"]
+
+
+def test_line_at_the_exit_of_the_start_box_means_nothing(bench):
+    show(bench)
+    bench.raw.crossing_lines = [CrossingLine(0, 500.0, 200.0, 500.0, -200.0, 1.0)]
+    bench.raw.crossing_count = 1
+    assert bench.tick("START_BOX", "LEAVING_BOX") == []
+    assert bench.sensors.element is None
+
+
+def test_measures_the_distance_to_a_slanted_line_at_the_middle(bench):
+    show(bench)
+    bench.raw.crossing_lines = [
+        CrossingLine(4, 400.0, -400.0, 900.0, -400.0, 1.0),  # of the road on the right
+        CrossingLine(1, 700.0, 300.0, 600.0, -100.0, 1.0),
+    ]
+    bench.raw.crossing_count = 1
+    assert bench.tick() == ["intersection_detected"]
+    assert bench.sensors.distance == pytest.approx(625 - 260)
+
+
+@pytest.mark.parametrize(("confidence", "x"), [(0.4, 500.0), (1.0, 900.0)])
+def test_ignores_uncertain_and_far_lines(bench, confidence, x):
+    show(bench)
+    bench.raw.crossing_lines = [CrossingLine(0, x, 200.0, x, -200.0, confidence)]
+    bench.raw.crossing_count = 1
+    assert bench.tick() == []
+
+
+def test_waits_at_the_intersection_if_the_tracking_is_dead(bench):
+    show(bench, (SIGNS.STOP, 500.0, -300.0))
+    bench.tick()
+    assert not bench.sensors.obstacle_has_priority
+    bench.tick("X_STOP", wait=1.0)
+    assert bench.sensors.obstacle_has_priority

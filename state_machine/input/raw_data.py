@@ -25,6 +25,18 @@ class TrackedObject:
     width: float  # mm
 
 
+@dataclass(frozen=True, slots=True)
+class CrossingLine:
+    """A line across a lane at an intersection, both ends in mm like above."""
+
+    line_type: int  # value of CrossingLineType
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    confidence: float  # 0 to 1
+
+
 @dataclass(slots=True)
 class RawData:
     """Written by the subscribers, read by the input modules in every tick.
@@ -47,3 +59,6 @@ class RawData:
     # Everything the tracking sees at the moment, and the number of its messages
     tracked_objects: list[TrackedObject] = field(default_factory=list)
     tracking_count: int = 0
+    # All lines of the intersection ahead, and the number of the messages
+    crossing_lines: list[CrossingLine] = field(default_factory=list)
+    crossing_count: int = 0
