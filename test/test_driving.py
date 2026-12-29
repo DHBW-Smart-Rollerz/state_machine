@@ -1,4 +1,4 @@
-"""Drives past obstacles in a small simulation, without ROS.
+"""Drives along a small simulated track, without ROS.
 
 The real statechart, environment and output work together here. Only the track, the
 camera and the car are simulated.
@@ -37,12 +37,25 @@ class Box:
     width: float = 200.0
 
 
+@dataclass
+class Pedestrian:
+    """Walks over the crosswalk as soon as the car has been standing for 1 s."""
+
+    position: float  # mm along the track
+    y: float  # -400 is the waiting area on the right, 800 the one on the left
+    speed: float = 300.0  # mm/s
+    goal: float | None = None  # None to stay in the waiting area
+
+
 class Simulation:
     """A straight track with obstacles. The car follows every command at once."""
 
     def __init__(self, *boxes: Box, settings: DrivingSettings | None = None):
         self.boxes = list(boxes)
         self.signs: dict[SIGNS, float] = {}
+        self.barred: tuple[float, float] | None = None  # start and end, right lane
+        self.pedestrians: list[Pedestrian] = []
+        self.standing_since: float | None = None
         self.x = self.y = self.time = self.velocity = 0.0
         self.raw = RawData()
         self.sensors = Sensors()
@@ -83,6 +96,10 @@ class Simulation:
         things += [
             (sign.value, x, -300.0, 0.0, 100.0) for sign, x in self.signs.items()
         ]
+        things += [
+            (OBJECTS.PEDESTRIAN.value, p.position, p.y, 0.0, 100.0)
+            for p in self.pedestrians
+        ]
         return [
             TrackedObject(i, cls, x - self.x, y - self.y, speed - own, 0.0, 0.9, width)
             for i, (cls, x, y, speed, width) in enumerate(things)
@@ -97,6 +114,14 @@ class Simulation:
         self.raw.right_path = (0.0, -self.y / 1000)
         self.raw.left_path = (0.0, (400 - self.y) / 1000)
         self.raw.path_count += 1
+
+        if self.velocity:
+            self.standing_since = None
+        elif self.standing_since is None:
+            self.standing_since = self.time
+        standing = self.time - (self.standing_since or self.time)
+        self.sensors.standstill_time = standing if self.standing_since else 0.0
+        self.walk()
 
         before = set(self.chart.configuration)
         events = self.environment.tick(self.sensors, before, self.time)
@@ -114,6 +139,14 @@ class Simulation:
         step = self.velocity * 1000 * TICK * 0.5  # steers at most 27 degrees
         self.y += max(-step, min(step, target - self.y))
         for box in self.boxes:
+            # Rules: it waits at least 500 mm before the area if we are already in it
+            if (
+                self.barred
+                and "BA_LEFT" in self.states
+                and box.speed < 0
+                and self.barred[1] < box.position < self.barred[1] + 510
+            ):
+                box.speed = 0.0
             box.position += box.speed * TICK
             overlaps = (
                 self.x - REAR < box.position + box.length
@@ -123,6 +156,25 @@ class Simulation:
             assert not overlaps, (
                 f"crash at {self.x:.0f} mm in {self.chart.configuration}"
             )
+
+        if self.barred is not None:
+            start, end = self.barred
+            beside = start < self.x + FRONT and self.x - REAR < end
+            # It covers the right lane from -200 to 200 mm, but begins and ends as a
+            # slope of 60 degrees
+            depth = min(self.x + FRONT - start, end - self.x + REAR) * 1.73
+            edge = -200 + min(depth, 400)
+            assert not (beside and self.y - HALF_WIDTH < edge), (
+                f"in the barred area at {self.x:.0f}"
+            )
+
+    def walk(self) -> None:
+        for p in self.pedestrians:
+            if p.goal is not None and self.sensors.standstill_time > 1:
+                step = p.speed * TICK
+                p.y += max(-step, min(step, p.goal - p.y))
+            if -200 < p.y < 600 and abs(self.x + FRONT - p.position) < 200:
+                assert self.velocity == 0, "drives although somebody is on the road"
 
     def run(self, seconds: float) -> None:
         for _ in range(round(seconds / TICK)):
@@ -180,6 +232,13 @@ def test_does_not_overtake_a_fast_obstacle():
     assert "DO_LEFT" not in sim.states
 
 
+def test_returns_early_in_front_of_an_obstacle_in_the_left_lane():
+    sim = Simulation(Box(3000, length=100), Box(4100, lane="left"))
+    sim.run(40)
+    assert sim.is_back()
+    assert sim.x > 5000
+
+
 def test_waits_for_oncoming_traffic():
     sim = Simulation(Box(3000), Box(5000, lane="left", speed=-300))
     while "SO_LEFT" not in sim.states:
@@ -229,6 +288,17 @@ def test_remembers_the_obstacle_when_it_leaves_the_image():
     assert sim.states.count("SO_LEFT") == 1
     assert sim.is_back()
     assert sim.x > 3000
+
+
+def test_does_not_start_overtaking_if_the_no_passing_zone_begins():
+    # The sign appears while Smarty already follows the obstacle
+    sim = Simulation(Box(2000, speed=200), Box(4000, lane="left", speed=-100))
+    while "DO_CHECK" not in sim.states:
+        sim.tick()
+        assert sim.time < 60
+    sim.signs = {SIGNS.NO_OVERTAKING: sim.x + 700}
+    sim.run(20)
+    assert "DO_LEFT" not in sim.states
 
 
 def test_gives_up_if_the_obstacle_is_faster():
@@ -294,11 +364,198 @@ def test_returns_after_remote_control_beside_the_obstacle():
         sim.tick()
         assert sim.time < 60
     sim.sensors.remote_active = True
-    sim.run(1)
-    sim.sensors.standstill_time = 1.0
-    sim.run(2)
+    sim.run(3)
     sim.sensors.remote_active = False
     sim.tick()
     assert "SO_PASS" in sim.chart.configuration
     sim.run(20)
     assert sim.is_back()
+
+
+# ---------------------------------------------------------------------------
+# Barred area
+# ---------------------------------------------------------------------------
+
+
+def barred_area(*boxes, start=3400.0, length=2000.0, sign=300.0) -> Simulation:
+    sim = Simulation(*boxes)
+    sim.signs = {SIGNS.PRIORITY_ONCOMING_TRAFFIC: start - sign}
+    sim.barred = (start, start + length)
+    return sim
+
+
+@pytest.mark.parametrize("sign", [300.0, 500.0])
+@pytest.mark.parametrize("length", [1000.0, 2000.0])
+def test_drives_around_a_barred_area(length, sign):
+    sim = barred_area(length=length, sign=sign)
+    while not (sim.x > 3400 and sim.is_back()):
+        sim.run(0.1)
+        assert sim.time < 60
+    # Back in the right lane within 2 m
+    assert sim.x - REAR < 3400 + length + 2000
+    order = ["BA_LEFT", "BA_PASS", "BA_RIGHT", "LANE_FOLLOW"]
+    assert [s for s in sim.states if s in order] == order
+
+
+def test_waits_before_the_barred_area_for_oncoming_traffic():
+    sim = barred_area(Box(5500, lane="left", speed=-300))
+    while "BA_LEFT" not in sim.states:
+        sim.tick()
+        assert sim.time < 60
+    assert sim.boxes[0].position < sim.x
+    assert 3400 - sim.x - FRONT == pytest.approx(400, abs=20)
+    sim.run(30)
+    assert sim.is_back()
+
+
+@pytest.mark.parametrize("length", [1500.0, 2000.0])
+@pytest.mark.parametrize("speed", [-200, -400, -600])
+def test_returns_in_front_of_an_obstacle_that_waits_behind_the_area(length, speed):
+    # Arrives behind the area when we are already in it
+    sim = barred_area(length=length)
+    while "BA_LEFT" not in sim.states:
+        sim.tick()
+    sim.boxes = [Box(3400 + length + 1200, lane="left", speed=speed)]
+    sim.run(40)
+    assert sim.is_back()
+    assert sim.x > sim.boxes[0].position
+
+
+def test_waits_for_somebody_at_the_far_end_of_the_barred_area():
+    # Not visible yet when the sign is detected
+    sim = barred_area(Box(6000, lane="left", speed=-200))
+    sim.run(60)
+    assert sim.is_back()
+
+
+def test_stays_left_if_the_barred_area_follows_an_obstacle():
+    sim = barred_area(Box(2000), start=3300)
+    sim.run(40)
+    assert sim.states.count("SO_LEFT") == 1
+    assert "BA_LEFT" not in sim.states
+    assert sim.is_back()
+
+
+def test_stays_left_if_an_obstacle_follows_the_barred_area():
+    sim = barred_area(Box(6400))
+    sim.run(45)
+    assert sim.states.count("BA_LEFT") == 1
+    assert "SO_LEFT" not in sim.states
+    assert sim.is_back()
+
+
+def test_does_not_overtake_at_the_barred_area():
+    sim = barred_area(Box(2300, speed=100))
+    while sim.boxes[0].position < 3400:
+        sim.tick()
+        assert "DO_LEFT" not in sim.states
+        assert sim.time < 60
+
+
+def test_remote_control_beside_the_barred_area():
+    sim = barred_area()
+    while not sim.x > 4000:
+        sim.tick()
+    sim.sensors.remote_active = True
+    sim.run(3)
+    sim.sensors.remote_active = False
+    sim.tick()
+    assert "BA_PASS" in sim.chart.configuration
+    sim.run(20)
+    assert sim.is_back()
+
+
+# ---------------------------------------------------------------------------
+# Crosswalk
+# ---------------------------------------------------------------------------
+
+
+def crosswalk(*pedestrians, sign=300.0) -> Simulation:
+    """A crosswalk from 3000 to 3400."""
+    sim = Simulation()
+    sim.signs = {SIGNS.CROSSWALK: 3000 - sign}
+    sim.pedestrians = list(pedestrians)
+    return sim
+
+
+def test_drives_over_an_empty_crosswalk_without_stopping():
+    sim = crosswalk()
+    sim.run(3)
+    while sim.x < 4000:
+        sim.tick()
+        assert sim.velocity > 0
+        assert sim.time < 60
+    assert "CW_PASS" in sim.states
+    assert "CW_STOP" not in sim.states
+    assert sim.states.count("LANE_FOLLOW") == 1
+
+
+@pytest.mark.parametrize(("start", "goal"), [(-400, 800), (800, -400)])
+def test_lets_a_pedestrian_cross(start, goal):
+    sim = crosswalk(Pedestrian(3200, start, goal=goal))
+    while "CW_STOP" not in sim.states or sim.velocity > 0:
+        sim.tick()
+        assert sim.time < 60
+    # Rules: at most 150 mm before the crosswalk
+    assert 0 < 3000 - sim.x - FRONT < 150
+    stopped_at = sim.time
+    while sim.velocity == 0:
+        sim.tick()
+        assert sim.time < stopped_at + 20
+    assert sim.time - stopped_at > 3
+    assert sim.pedestrians[0].y == pytest.approx(goal, abs=250)
+    sim.run(10)
+    assert sim.x > 4000
+    assert sim.states.count("CW_APPROACH") == 1
+
+
+def test_waits_if_the_pedestrian_is_beside_the_image():
+    # Invisible as soon as we stand, and walks later than usual
+    sim = crosswalk(Pedestrian(3200, -400, goal=800))
+    look = sim.look
+    sim.look = lambda: [
+        obj
+        for obj in look()
+        if sim.velocity or obj.class_id != 10 or -300 < obj.y < 300
+    ]
+    walk = sim.walk
+    sim.walk = lambda: walk() if sim.sensors.standstill_time > 4 else None
+    sim.run(40)
+    assert "CW_STOP" in sim.states
+    assert sim.x > 4000
+
+
+def test_waits_for_both_pedestrians():
+    sim = crosswalk(
+        Pedestrian(3150, -400, goal=800), Pedestrian(3250, 800, speed=100, goal=-400)
+    )
+    sim.run(45)
+    assert sim.x > 4000
+
+
+def test_goes_on_if_the_pedestrian_never_walks():
+    sim = crosswalk(Pedestrian(3200, -400))
+    while "CW_STOP" not in sim.states or sim.velocity > 0:
+        sim.tick()
+        assert sim.time < 60
+    sim.run(7.5)
+    assert sim.velocity == 0
+    sim.run(5)
+    assert sim.x > 3000
+
+
+def test_pedestrian_elsewhere_does_not_matter():
+    sim = crosswalk(Pedestrian(4500, -400))
+    sim.run(25)
+    assert "CW_PASS" in sim.states
+    assert "CW_STOP" not in sim.states
+
+
+def test_checks_the_crosswalk_behind_a_dynamic_obstacle():
+    sim = crosswalk(Pedestrian(3200, -400, goal=800))
+    sim.boxes = [Box(1500, speed=200)]
+    while sim.x < 3500:
+        sim.tick()
+        assert "DO_LEFT" not in sim.states
+        assert sim.time < 60
+    assert "CW_STOP" in sim.states

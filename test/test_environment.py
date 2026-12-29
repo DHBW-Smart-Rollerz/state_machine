@@ -1,11 +1,12 @@
 """Tests of the lanes and the zones, without ROS."""
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from sismic.io import import_from_yaml
-from smarty_utils.enums import SIGNS
+from smarty_utils.enums import OBJECTS, SIGNS
 
 from state_machine.input.environment import Environment
 from state_machine.input.raw_data import RawData, TrackedObject
@@ -130,6 +131,17 @@ def test_far_signs_are_ignored(bench):
     assert not bench.sensors.on_expressway
 
 
+def test_sees_signs_from_the_left_lane(bench):
+    bench.signs(SPEED_LIMIT_30=400.0)
+    bench.raw.tracked_objects = [
+        replace(obj, y=-700.0) for obj in bench.raw.tracked_objects
+    ]
+    assert bench.tick("SO_PASS", "NO_LIMIT") == [
+        "speed_limit_detected",
+        "obstacle_passed",
+    ]
+
+
 def test_speed_limit(bench):
     bench.signs(SPEED_LIMIT_30=400.0)
     assert bench.tick() == ["speed_limit_detected"]
@@ -148,6 +160,8 @@ def test_no_passing_ends_only_when_the_sign_is_reached(bench):
     bench.signs(NO_OVERTAKING=700.0)
     bench.tick()
     assert bench.sensors.no_passing
+    bench.signs()
+    bench.drive(1000)
     # The first estimate of the distance is wrong and gets corrected
     bench.signs(NO_OVERTAKING_LIFTED=200.0)
     bench.tick()
@@ -191,7 +205,7 @@ def test_expressway_waits_until_the_statechart_can_react(bench):
     bench.signs()
     assert bench.sensors.on_expressway
     assert bench.tick("LANE_FOLLOW") == ["expressway_detected"]
-    assert bench.tick("EXPRESSWAY") == []
+    assert bench.drive(5000, "EXPRESSWAY") == []
     bench.signs(FAST_TRACK_LIFTED=100.0)
     bench.tick("EXPRESSWAY")
     bench.signs()
@@ -223,3 +237,67 @@ def test_other_signs_do_not_end_the_no_passing_zone(bench):
     bench.signs(STOP=300.0)
     bench.tick()
     assert bench.sensors.no_passing
+
+
+def show(bench, *objects):
+    """Show objects, given as (type, x, y). Smarty is in the middle of the right lane."""
+    bench.see((0.0,), (0.4,))
+    bench.raw.tracking_count += 1
+    bench.raw.tracked_objects = [
+        TrackedObject(i, kind.value, x, y, 0.0, 0.0, 0.9, 100.0)
+        for i, (kind, x, y) in enumerate(objects)
+    ]
+
+
+def test_does_not_trust_the_tracking_when_the_sign_has_left_the_image(bench):
+    show(bench, (SIGNS.CROSSWALK, 500.0, -300.0))
+    bench.tick()
+    distance = bench.sensors.distance
+    assert distance == pytest.approx(500 + 300 - 260)
+    # Smarty stands, but the tracking still assumes the old speed and moves the sign
+    show(bench, (SIGNS.CROSSWALK, 100.0, -300.0))
+    bench.tick()
+    assert bench.sensors.distance == distance
+
+
+def test_crosswalk_is_clear_only_after_both_pedestrians_have_crossed(bench):
+    sign = (SIGNS.CROSSWALK, 500.0, -300.0)
+    show(
+        bench,
+        sign,
+        (OBJECTS.PEDESTRIAN, 900.0, -400.0),
+        (OBJECTS.PEDESTRIAN, 900.0, 800.0),
+    )
+    bench.tick()
+    assert bench.sensors.pedestrian_detected
+    show(
+        bench,
+        sign,
+        (OBJECTS.PEDESTRIAN, 900.0, 800.0),
+        (OBJECTS.PEDESTRIAN, 900.0, 850.0),
+    )
+    bench.tick()
+    assert not bench.sensors.pedestrian_cleared
+    show(
+        bench,
+        sign,
+        (OBJECTS.PEDESTRIAN, 900.0, 800.0),
+        (OBJECTS.PEDESTRIAN, 900.0, -400.0),
+    )
+    bench.tick()
+    assert bench.sensors.pedestrian_cleared
+
+
+def test_does_not_return_into_the_obstacle_beside_us(bench):
+    show(bench, (OBJECTS.VEHICLE, 100.0, 0.0), (OBJECTS.VEHICLE, 600.0, 400.0))
+    assert bench.tick("SO_PASS") == []
+
+
+def test_checks_the_crosswalk_again_after_remote_control(bench):
+    show(bench, (SIGNS.CROSSWALK, 500.0, -300.0))
+    assert bench.tick() == ["crosswalk_detected"]
+    bench.tick("CROSSWALK")
+    bench.tick("RC_MODE")
+    # The way back may lead through RETURN_RIGHT first instead of CROSSWALK
+    bench.tick("RETURN_RIGHT")
+    assert bench.tick() == ["crosswalk_detected"]

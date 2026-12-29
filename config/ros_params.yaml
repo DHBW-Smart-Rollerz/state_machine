@@ -57,6 +57,19 @@ state_machine:
       left_lane_distance: 2500.0
       left_lane_time: 3.0 # s
       obstacle_spacing: 1000.0
+      return_distance: 450.0
+      early_return_distance: 300.0
+      # Barred area and crosswalk, distances in mm
+      element_distance: 800.0
+      sign_to_element: 300.0
+      sign_tolerance: 200.0
+      barred_area_length: 2000.0
+      barred_check_distance: 800.0
+      crosswalk_length: 400.0
+      rear_offset: 100.0 # placeholder
+      crosswalk_decision_distance: 200.0
+      pedestrian_clear_time: 0.5 # s
+      pedestrian_patience: 8.0 # s
 
     # To be tuned on the track, explained in output/driving_orders.py
     driving:

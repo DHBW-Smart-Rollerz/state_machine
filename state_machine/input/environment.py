@@ -1,14 +1,15 @@
-"""Step 2: what is on the track. So far lanes, zones and obstacles."""
+"""Step 2: what is on the track: lanes, zones, obstacles and other elements."""
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 from smarty_utils.enums import OBJECTS, SIGNS
 
 from state_machine.input.raw_data import Event, RawData, TrackedObject
-from state_machine.logic.sensors import Lane, Sensors
+from state_machine.logic.sensors import Element, Lane, Sensors
 
 # None of these elements exists on an expressway. If we see one of their signs, we must
 # have missed the sign at the end of the expressway
@@ -19,9 +20,27 @@ NOT_ON_EXPRESSWAY = (
     SIGNS.PRIORITY_ONCOMING_TRAFFIC,
     SIGNS.PARKING,
 )
+# Dynamic obstacles must not be overtaken in front of these signs
+NO_OVERTAKING_NEAR = {
+    SIGNS.STOP.value,
+    SIGNS.GIVE_WAY.value,
+    SIGNS.CROSSWALK.value,
+    SIGNS.PRIORITY_ONCOMING_TRAFFIC.value,
+    SIGNS.NO_OVERTAKING.value,
+}
 # States in which the obstacle may leave the image, although it is still there: Smarty
 # pulls out, or the remote control drives anywhere
-OBSTACLE_OUT_OF_SIGHT = {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS", "RC_MODE"}
+OBSTACLE_OUT_OF_SIGHT = {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS", "BA_PASS", "RC_MODE"}
+# States in which Smarty is in the left lane and waits for the event to return, and the
+# name of that event
+RETURN_EVENTS = {
+    "SO_PASS": "obstacle_passed",
+    "DO_PASS": "obstacle_passed",
+    "BA_PASS": "barred_area_passed",
+}
+
+# Where a pedestrian is, seen from Smarty
+Side = Literal["right", "road", "left"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +96,35 @@ class EnvironmentSettings:
     # A standing obstacle in the left lane only matters up to this far behind the one we
     # want to pass. According to the rules there are at least 1000 mm between them
     obstacle_spacing: float = 1000.0
+    # Return to the right earlier if something in the left lane is this close to the
+    # front edge, but only if Smarty is at least early_return_distance beyond the front
+    # of what it passes
+    return_distance: float = 450.0
+    early_return_distance: float = 300.0
+
+    # --- Barred area and crosswalk, all distances in mm ---
+    # Only their signs are detected. According to the rules an element begins 300 to
+    # 500 mm behind its sign, so it begins at the first value at the earliest and at the
+    # sum of both at the latest
+    element_distance: float = 800.0  # signs further away than this are ignored
+    sign_to_element: float = 300.0
+    sign_tolerance: float = 200.0
+    barred_area_length: float = 2000.0  # the longest one that the rules allow
+    # Oncoming traffic is only checked from here on, seen from the origin. Further away
+    # we cannot see the end of a long barred area, somebody could still be in there
+    barred_check_distance: float = 800.0
+    crosswalk_length: float = 400.0
+    # From the origin to the rear edge of Smarty
+    # TODO: Placeholder, measure it together with front_offset
+    rear_offset: float = 100.0
+    # If no pedestrian was seen until the front edge is this close to the crosswalk, we
+    # do not stop. The later we decide, the longer we can look
+    crosswalk_decision_distance: float = 200.0
+    # Seconds that the road has to be empty after all pedestrians have crossed it
+    pedestrian_clear_time: float = 0.5
+    # If we do not know whether they have crossed, wait until Smarty has been standing
+    # and the road has been empty for this many seconds
+    pedestrian_patience: float = 8.0
 
 
 class Watchdog:
@@ -135,12 +183,14 @@ class Zone:
         self._end = end.value
         self._distance = distance
         self.active = False
-        # Reading of the distance counter at the end sign, None if it was not seen yet
+        # Readings of the distance counter at both signs, if they were seen
+        self._begins_at = -math.inf
         self._ends_at: float | None = None
 
     def reset(self) -> None:
         """Forget everything, a new attempt starts."""
         self.active = False
+        self._begins_at = -math.inf
         self._ends_at = None
 
     def update(self, objects: list[TrackedObject], driven: float) -> None:
@@ -150,22 +200,22 @@ class Zone:
             objects: Everything the tracking sees at the moment.
             driven: Reading of the distance counter in mm.
         """
-        near = {
-            obj.class_id: obj
-            for obj in objects
-            if math.hypot(obj.x, obj.y) < self._distance
-        }
+        near = {obj.class_id: obj for obj in objects if _is_ahead(obj, self._distance)}
         # The sign leaves the image before we reach it. So remember where it stands, and
         # correct it as long as it is visible
         if self._end in near:
             self._ends_at = driven + near[self._end].x
-        reached_end = self._ends_at is not None and driven >= self._ends_at
-        if reached_end or self._impossible & near.keys():
+        if self._begin in near:
+            self._begins_at = driven + near[self._begin].x
+            self.active = True
+        if self._impossible & near.keys():
             self.active = False
             self._ends_at = None
-        # Checked last, because the next zone may begin where this one ends
-        if self._begin in near:
-            self.active = True
+        elif self._ends_at is not None and driven >= self._ends_at:
+            # The next zone may begin where this one ends, then both signs stand next to
+            # each other. According to the rules it is that or at least 500 mm
+            self.active = self._begins_at > self._ends_at - 250
+            self._ends_at = None
 
 
 class MotionFilter:
@@ -226,6 +276,51 @@ class Obstacle:
     dynamic: bool
 
 
+@dataclass(slots=True)
+class SignedElement:
+    """An element behind its sign, remembered until Smarty has passed it."""
+
+    name: Element
+    start: float  # reading of the distance counter where it begins at the earliest
+    length: float  # until Smarty has certainly passed it, in mm
+    # The statechart has entered the state of the element
+    entered: bool = False
+    # The statechart is finished with it, although we have not passed it yet. This
+    # happens at the crosswalk: LANE_FOLLOW is what drives over it after stopping
+    done: bool = False
+
+
+@dataclass(slots=True)
+class PedestrianWatch:
+    """Remembers which pedestrians were at the crosswalk and who has crossed it.
+
+    A pedestrian who is no longer visible has not necessarily left: close to the
+    crosswalk the waiting areas are beside the image. So only those count as gone who
+    were seen on the other side.
+    """
+
+    # By tracked_id: side where the pedestrian was seen first, and last
+    first: dict[int, Side] = field(default_factory=dict)
+    last: dict[int, Side] = field(default_factory=dict)
+    road_used_at: float = -math.inf
+
+    def update(self, seen: dict[int, Side], time: float) -> None:
+        """Store where the visible pedestrians are."""
+        if "road" in seen.values():
+            self.road_used_at = time
+        self.last |= seen
+        for tracked_id, side in seen.items():
+            if side != "road":
+                self.first.setdefault(tracked_id, side)
+
+    def have_crossed(self) -> bool:
+        """Check whether everybody is on the other side."""
+        return bool(self.last) and all(
+            side != "road" and side != self.first[tracked_id]
+            for tracked_id, side in self.last.items()
+        )
+
+
 class Environment:
     """Translates what the cameras see into fields and events for the statechart."""
 
@@ -250,6 +345,10 @@ class Environment:
         self._obstacle: Obstacle | None = None
         # When something was last in the left lane, None before the first look
         self._left_blocked_at: float | None = None
+        # How far ahead the left lane is free, in mm from the origin
+        self._left_free = math.inf
+        self._element: SignedElement | None = None
+        self._pedestrians = PedestrianWatch()
 
         self._speed_limit = Zone(
             SIGNS.SPEED_LIMIT_30, SIGNS.SPEED_LIMIT_30_LIFTED, s.speed_limit_distance
@@ -279,9 +378,16 @@ class Environment:
         self._count_distance(time)
         self._update_lanes(sensors, time)
         events = self._update_zones(sensors, active)
-        events += self._update_obstacles(sensors, active, time)
-        # TODO: Intersections, barred areas, crosswalks and the parking zone follow in
-        # the next steps
+        fresh = self._tracking_watchdog.is_fresh(self._raw.tracking_count, time)
+        # Without objects or paths we cannot know whether a lane is clear
+        can_see = fresh and None not in (sensors.right_path, sensors.left_path)
+        objects = self._raw.tracked_objects if fresh else []
+        self._update_element(objects, active)
+        self._update_obstacles(sensors, objects, active, time)
+        self._update_clearance(sensors, objects, time, can_see=can_see)
+        self._update_pedestrians(sensors, objects, time, can_see=can_see)
+        events += self._report_next(sensors, active)
+        # TODO: Intersections and the parking zone follow in the next steps
         return events
 
     def _count_distance(self, time: float) -> None:
@@ -346,63 +452,248 @@ class Environment:
         return offset <= self._settings.lane_tolerance
 
     # ---------------------------------------------------------------------------
+    # What comes next
+    # ---------------------------------------------------------------------------
+
+    def _report_next(self, sensors: Sensors, active: set[str]) -> list[Event]:
+        """Set the fields of the next element or obstacle and send its events."""
+        element, obstacle = self._select_next(active)
+        sensors.element = sensors.distance = None
+        sensors.at_element = sensors.obstacle_ahead = False
+        start = None
+        distance = 0.0
+        if element is not None:
+            sensors.element = element.name
+            start = element.start
+        elif obstacle is not None:
+            dynamic = obstacle.dynamic
+            sensors.element = "dynamic_obstacle" if dynamic else "static_obstacle"
+            start = obstacle.position
+        if start is not None:
+            distance = start - self._driven - self._settings.front_offset
+            sensors.distance = max(0.0, distance)
+            sensors.at_element = distance <= 0
+            sensors.obstacle_ahead = (
+                sensors.element == "dynamic_obstacle" and distance > 0
+            )
+
+        # All events depend on the active state instead of being sent once. So none can
+        # get lost, and Smarty never gets stuck in a state
+        events: list[Event] = []
+        if "LANE_FOLLOW" in active and (element or (obstacle and distance > 0)):
+            events.append((f"{sensors.element}_detected", {}))
+        if self._can_return():
+            events += [(RETURN_EVENTS[s], {}) for s in active & RETURN_EVENTS.keys()]
+        if "CW_APPROACH" in active and (
+            sensors.pedestrian_detected
+            or sensors.element != "crosswalk"
+            or (sensors.distance or 0.0) <= self._settings.crosswalk_decision_distance
+        ):
+            events.append(("waiting_areas_checked", {}))
+        if "CW_PASS" in active and self._element is None:
+            events.append(("crosswalk_passed", {}))
+        return events
+
+    def _select_next(
+        self, active: set[str]
+    ) -> tuple[SignedElement | None, Obstacle | None]:
+        """Return the element or the obstacle, whatever matters now."""
+        element, obstacle = self._element, self._obstacle
+        if element is None or element.done:
+            return None, obstacle
+        if obstacle is None or active & {"BARRED_AREA", "CROSSWALK"}:
+            return element, None
+        # Finish the manoeuvre first, the obstacle is beside us
+        passing = active & {"STATIC_OBSTACLE", "DO_LEFT", "DO_PASS"}
+        if passing or obstacle.position < element.start:
+            return None, obstacle
+        return element, None
+
+    def _can_return(self) -> bool:
+        """Check whether to change back to the right lane."""
+        s = self._settings
+        blocked: list[float] = []  # where the things begin that are in the way
+        if self._obstacle is not None:
+            blocked.append(self._obstacle.position)
+        # A barred area right behind an obstacle: stay in the left lane until its end
+        if (
+            self._element is not None
+            and self._element.name == "barred_area"
+            and self._element.start - self._driven <= s.lost_distance
+        ):
+            blocked.append(self._element.start)
+        if not blocked:
+            return True
+        # We do not know how long these things are and expect the worst. But an oncoming
+        # obstacle only waits behind the barred area, so this must be the end of it
+        must_return = self._left_free - s.front_offset < s.return_distance
+        return must_return and self._driven - max(blocked) > s.early_return_distance
+
+    def _update_clearance(
+        self,
+        sensors: Sensors,
+        objects: list[TrackedObject],
+        time: float,
+        *,
+        can_see: bool,
+    ) -> None:
+        """Find out whether both lanes are clear."""
+        s = self._settings
+        if self._left_blocked_at is None or not can_see:
+            self._left_blocked_at = time
+        left_is_clear = time - self._left_blocked_at >= s.left_lane_time
+
+        element, obstacle = self._element, self._obstacle
+        barred_ahead = -math.inf  # distance to the barred area
+        if element is not None and element.name == "barred_area":
+            barred_ahead = element.start - self._driven
+        sensors.no_oncoming_traffic = (
+            left_is_clear and barred_ahead <= s.barred_check_distance
+        )
+        # The rules forbid to overtake dynamic obstacles there. So do not even start if
+        # we see such a sign further ahead, overtaking takes a long distance
+        sign_ahead = any(
+            obj.class_id in NO_OVERTAKING_NEAR and _is_ahead(obj, s.left_lane_distance)
+            for obj in objects
+        )
+        forbidden = (
+            obstacle is not None
+            and obstacle.dynamic
+            and (
+                obstacle.speed > s.overtaking_speed
+                or sensors.no_passing
+                or element is not None
+                or sign_ahead
+            )
+        )
+        sensors.left_lane_clear = left_is_clear and not forbidden
+        # Never return into a barred area
+        sensors.right_lane_clear = (
+            can_see and obstacle is None and barred_ahead == -math.inf
+        )
+
+    # ---------------------------------------------------------------------------
+    # Barred area and crosswalk
+    # ---------------------------------------------------------------------------
+
+    def _update_element(self, objects: list[TrackedObject], active: set[str]) -> None:
+        """Look for the signs of the elements and remember where the next one is."""
+        s = self._settings
+        if "ARMED" in active:
+            self._element = None
+            return
+        element = self._element
+        if element is not None:
+            if "LANE_FOLLOW" in active and element.entered:
+                element.done = True
+            if active & {"BARRED_AREA", "CROSSWALK"}:
+                element.entered = True
+            if "RC_MODE" in active:
+                # Interrupted, the statechart starts it again afterwards
+                element.entered = False
+            if self._driven >= element.start + element.length:
+                self._element = None
+
+        rest = s.sign_tolerance + s.rear_offset
+        lengths: dict[int, tuple[Element, float]] = {
+            SIGNS.PRIORITY_ONCOMING_TRAFFIC.value: (
+                "barred_area",
+                s.barred_area_length + rest,
+            ),
+            SIGNS.CROSSWALK.value: ("crosswalk", s.crosswalk_length + rest),
+        }
+        for obj in objects:
+            if obj.class_id not in lengths or not _is_ahead(obj, s.element_distance):
+                continue
+            name, length = lengths[obj.class_id]
+            start = self._driven + obj.x + s.sign_to_element
+            if self._element is None:
+                self._element = SignedElement(name, start, length)
+                self._pedestrians = PedestrianWatch()
+            elif self._element.name == name and obj.x > s.blind_distance:
+                # Only correct it while the sign is really visible. Afterwards the
+                # tracking guesses for a while, wrongly if Smarty slows down
+                self._element.start = start
+
+    def _update_pedestrians(
+        self,
+        sensors: Sensors,
+        objects: list[TrackedObject],
+        time: float,
+        *,
+        can_see: bool,
+    ) -> None:
+        """Watch the crosswalk and its waiting areas."""
+        s = self._settings
+        element = self._element
+        if element is None or element.name != "crosswalk":
+            sensors.pedestrian_detected = sensors.pedestrian_cleared = False
+            return
+        watch = self._pedestrians
+        if not can_see:
+            # Somebody could be on the road without us knowing
+            watch.road_used_at = time
+        # The waiting areas are about as long as the crosswalk. The tolerance is added
+        # on both sides, because the measured positions are not exact either
+        start = element.start - self._driven - s.sign_tolerance
+        end = start + s.crosswalk_length + 3 * s.sign_tolerance
+        seen: dict[int, Side] = {
+            obj.tracked_id: self._side_of(obj, sensors)
+            for obj in objects
+            if obj.class_id == OBJECTS.PEDESTRIAN.value and start < obj.x < end
+        }
+        if can_see:
+            watch.update(seen, time)
+
+        sensors.pedestrian_detected = bool(watch.last)
+        empty_for = time - watch.road_used_at
+        sensors.pedestrian_cleared = (
+            watch.have_crossed() and empty_for >= s.pedestrian_clear_time
+        ) or min(empty_for, sensors.standstill_time) >= s.pedestrian_patience
+
+    def _side_of(self, obj: TrackedObject, sensors: Sensors) -> Side:
+        """Return on which side of the road an object is, or whether it is on it."""
+        if self._lane_of(obj, sensors) is not None or sensors.right_path is None:
+            return "road"
+        middle_of_right_lane = float(np.polyval(sensors.right_path, obj.x / 1000))
+        return "right" if obj.y < middle_of_right_lane * 1000 else "left"
+
+    # ---------------------------------------------------------------------------
     # Obstacles
     # ---------------------------------------------------------------------------
 
     def _update_obstacles(
-        self, sensors: Sensors, active: set[str], time: float
-    ) -> list[Event]:
-        """Look for obstacles in both lanes and report the next one."""
-        s = self._settings
+        self,
+        sensors: Sensors,
+        objects: list[TrackedObject],
+        active: set[str],
+        time: float,
+    ) -> None:
+        """Look for obstacles in both lanes."""
         if "ARMED" in active:
             self._obstacle = None
             self._left_blocked_at = None
-        fresh = self._tracking_watchdog.is_fresh(self._raw.tracking_count, time)
-        vehicles = [
-            obj
-            for obj in (self._raw.tracked_objects if fresh else [])
-            if obj.class_id == OBJECTS.VEHICLE.value
-        ]
+        vehicles = [obj for obj in objects if obj.class_id == OBJECTS.VEHICLE.value]
         self._motion.update(vehicles, self._own_speed(), time)
         lanes = [(obj, self._lane_of(obj, sensors)) for obj in vehicles]
         self._follow_obstacle(
             [obj for obj, lane in lanes if lane == "right"], active, time
         )
-
-        # Without objects or paths we cannot know whether a lane is clear
-        can_see = fresh and None not in (sensors.right_path, sensors.left_path)
-        left = [obj for obj, lane in lanes if lane == "left"]
-        if (
-            self._left_blocked_at is None
-            or not can_see
-            or any(self._blocks_left_lane(obj, time) for obj in left)
-        ):
+        in_left_lane = [obj for obj, lane in lanes if lane == "left"]
+        if any(self._blocks_left_lane(obj, time) for obj in in_left_lane):
             self._left_blocked_at = time
-        too_fast = (
-            self._obstacle is not None and self._obstacle.speed > s.overtaking_speed
+        # While we change lanes for about 2 s, the others come closer. Not more than
+        # 300 mm though, because they have to stop 500 mm in front of a barred area. If
+        # we returned even earlier, we would drive into it
+        own = self._own_speed()
+        self._left_free = min(
+            (
+                obj.x - min(max(0.0, -obj.velocity_x - own) * 2, 300)
+                for obj in in_left_lane
+                if obj.x > 0
+            ),
+            default=math.inf,
         )
-        sensors.left_lane_clear = (
-            time - self._left_blocked_at >= s.left_lane_time and not too_fast
-        )
-        sensors.right_lane_clear = can_see and self._obstacle is None
-
-        if self._obstacle is None:
-            sensors.element = sensors.distance = None
-            sensors.at_element = sensors.obstacle_ahead = False
-            # Also reached if the obstacle has driven off. Compared with the state
-            # instead of sent once, so Smarty can never get stuck in the left lane
-            passing = active & {"SO_PASS", "DO_PASS"}
-            return [("obstacle_passed", {})] if passing else []
-
-        dynamic = self._obstacle.dynamic
-        distance = self._obstacle.position - self._driven - s.front_offset
-        sensors.element = "dynamic_obstacle" if dynamic else "static_obstacle"
-        sensors.distance = max(0.0, distance)
-        sensors.at_element = distance <= 0
-        sensors.obstacle_ahead = dynamic and not sensors.at_element
-        if "LANE_FOLLOW" in active and not sensors.at_element:
-            return [(f"{sensors.element}_detected", {})]
-        return []
 
     def _lane_of(self, obj: TrackedObject, sensors: Sensors) -> Lane | None:
         """Return the lane an object is in, None if it is beside the track."""
@@ -447,7 +738,7 @@ class Environment:
             if passed or vanished or ahead > s.lost_distance:
                 self._obstacle = None
 
-        passing = active & {"SO_PASS", "DO_PASS"}
+        passing = active & RETURN_EVENTS.keys()
         reach = s.lost_distance if passing else s.obstacle_distance
         ahead = [obj for obj in in_right_lane if 0 < obj.x < reach]
         if self._obstacle is None and ahead and "ARMED" not in active:
@@ -487,6 +778,15 @@ class Environment:
             obstacle.dynamic = True
         if obstacle.dynamic:
             obstacle.speed = max(0.0, visible.velocity_x + self._own_speed())
+
+
+def _is_ahead(obj: TrackedObject, distance: float) -> bool:
+    """Check whether an object is ahead of Smarty and not too far away.
+
+    Only the way forward counts. In the left lane a sign is far away on the right side,
+    but we still reach it just as soon.
+    """
+    return 0 < obj.x < distance
 
 
 def _usable(path: tuple[float, ...] | None) -> tuple[float, ...] | None:
